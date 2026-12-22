@@ -1,0 +1,11 @@
+{
+  "chromium": false,
+  "apt": [],
+  "git": false,
+  "effort": "xhigh",
+  "timer": null,
+  "memory": null,
+  "cpus": null,
+  "shm": "1g",
+  "continue": null
+}
