@@ -7,5 +7,10 @@
   "memory": null,
   "cpus": null,
   "shm": "1g",
-  "continue": null
+  "continue": null,
+  "tests": {
+    "apt": [],
+    "timeout": 10,
+    "testTimeout": 60
+  }
 }

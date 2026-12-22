@@ -29,6 +29,7 @@ The model server address, port, token, model name, context size, sampling parame
 | `sbx-model-relay` | accepts only `POST /v1/messages` from the agent over a Unix socket, adds the token, model and sampling | `direct`: Docker default network. `tailscale`: internal `sbx-egress` only, no internet |
 | `sbx-ts-egress` | outbound-only Tailscale node (`--shields-up`) with an HTTP proxy for the relay | `sbx-egress` + `sbx-uplink`; `tailscale` route only |
 | `sbx-app-port` | forwards host `127.0.0.1:APP_HOST_PORT` to the app (port 3000) in `sbx-agent` | Docker default network; `tailscale` route only (with `direct`, the relay does this) |
+| `sbx-tester` | grades `work/` with the task's tests after the session (see [Automatic tests](#automatic-tests)); a one-off container: preflight in `up`/`start`/`build`, grading after the session and in `test` | none |
 
 In `docker ps` they appear as `agent-sandbox-sbx-agent-1` and so on.
 
@@ -96,6 +97,7 @@ Tasks/<name>/
   requirements.txt   # Python packages in pip format (required; may be empty)
   starter/           # optional: copied into the root of work/, committed with the run
   data/              # optional: copied to work/data/, not committed (datasets, databases)
+  tests/             # optional: automatic tests, see Automatic tests
 ```
 
 Any other name in the folder is an error, so typos like `Data/` or the old `requirements.md` are caught. `starter/` must not contain `data`, and neither folder may contain symlinks. `Task.md` should tell the agent about `/work/data` and the starter code; the harness prompt does not mention them.
@@ -113,6 +115,7 @@ Any other name in the folder is an error, so typos like `Data/` or the old `requ
 | `cpus` | no limit | CPU limit, e.g. `4` or `1.5`. |
 | `shm` | `"1g"` | Size of `/dev/shm` (Chromium and PyTorch data loaders use it). |
 | `continue` | `null` | Start `work/` from an earlier run: `"run_5"` or `"last"`. See below. |
+| `tests` | `null` | Tester options: `{"apt": [...], "timeout": 60, "testTimeout": 300}`. See [Automatic tests](#automatic-tests). |
 
 The image options (`chromium`, `apt`) and limits are saved in `run.json`, and `up` on an existing run keeps them. Docker Desktop's own VM size (Settings → Resources) still caps memory and CPUs.
 
@@ -120,7 +123,7 @@ The image options (`chromium`, `apt`) and limits are saved in `run.json`, and `u
 
 With `"continue": "run_5"`, or `-Continue run_5` on the command line, the new run's `work/` begins as a copy of `runs/run_5/work`. One task builds something and a later task fixes or extends it. `"last"` means the newest run whose session started (prepared and failed builds are skipped); `-Continue none` starts empty even if `task.json` says otherwise. The flag applies only when a new run is created: by `start`, or by `up` when there is no run yet.
 
-`work/` is filled in this order: the earlier run's `work/` → `starter/` on top (e.g. new failing tests or a bug report; a file with the same name replaces the old one) → `data/` into `work/data`. Everything is copied, including `.git` (with git enabled, the history continues), `work/data` and dependency folders such as `node_modules`. The earlier work was written by the agent, so the copy never follows symlinks: links are recreated as links with the same target, and FIFOs and other special files are skipped. `run.json` records `continuedFrom` (the actual run name, also when `last` was used) and that run's `taskSource`.
+`work/` is filled in this order: the earlier run's `work/` → `starter/` on top (e.g. new failing tests or a bug report; a file with the same name replaces the old one) → `tests/visible/` into `work/tests` → `data/` into `work/data`. Everything is copied, including `.git` (with git enabled, the history continues), `work/data` and dependency folders such as `node_modules`. The earlier work was written by the agent, so the copy never follows symlinks: links are recreated as links with the same target, and FIFOs and other special files are skipped. `run.json` records `continuedFrom` (the actual run name, also when `last` was used) and that run's `taskSource`.
 
 When the current task finishes, run `start` again with the parameters you want. The script saves the HTML report of the previous run, prepares the next `runs/run_N` folder and builds a clean environment from it. A second launch is refused while the agent is working. `./sandbox.ps1 build -Task ./Tasks/task_game` test-builds the selected task in a temporary context without recreating containers.
 
@@ -141,17 +144,76 @@ runs/run_2/
   run.env          # settings snapshot, token redacted
   agent.cjs, relay.cjs, timer.py
   agents.json      # coordinator and worker roles
-  run.json         # parameters, image, times, deadline and status
+  run.json         # parameters, image, times, deadline, status and the test summary
   events.jsonl     # Claude Code events
   responses.html   # self-contained HTML report of agent activity
+  tests/, testkit/ # tester inputs: the task's test suites and the harness (tasks with tests only)
+  test-results/    # results.json, per-suite pytest output, JUnit XML (tasks with tests only)
 ```
 
-In git (see `.gitignore`), run folders are kept: the generated project, inputs, `run.json`, `run.env` and `responses.html`. Raw logs are not: `events.jsonl`, and in older runs `responses/` and `claude/`. Neither is `work/data/`, the copy of the task's data. Neither are dependency and cache folders the agent creates in `work/` (`node_modules`, `.venv`, ...) or `*.log` files. The HTML report already contains the agent activity, including prompts and thinking, so check it before publishing a repository.
+In git (see `.gitignore`), run folders are kept: the generated project, inputs, `run.json`, `run.env`, `responses.html` and `test-results/`. Raw logs are not: `events.jsonl`, and in older runs `responses/` and `claude/`. Neither is `work/data/`, the copy of the task's data. Neither are dependency and cache folders the agent creates in `work/` (`node_modules`, `.venv`, ...) or `*.log` files. The HTML report already contains the agent activity, including prompts and thinking, so check it before publishing a repository.
 
 `runs/run_1` holds a finished run started before the switch to this layout, including the project, inputs and original logs. Run code from `work` inside the container. `./sandbox.ps1 logs` creates or refreshes the HTML report of the current run, including while the agent is working. The report and events may contain prompts and code.
 
 - `./sandbox.ps1 stop` stops the project and keeps its state. Bring it back with `up`.
 - `./sandbox.ps1 reset` saves the HTML report of the existing agent and removes the project's containers and volumes. Run folders are kept. The next `start` creates a new folder.
+
+## Automatic tests
+
+A task can grade the agent's work automatically. Tests run in `sbx-tester`, a separate container built from the agent image plus test-only tools the agent never gets (for example real git to compare `minigit` against, or real torch to compare an agent's numpy implementation against). It has no network and works on a private tmpfs copy of `work/`, so tests cannot change the run.
+
+```text
+Tasks/<name>/tests/
+  hidden/            # pytest suite the agent never sees (not copied to work/, not in the agent image)
+  visible/           # pytest suite copied to work/tests for the agent, graded from the task's pristine copy
+  requirements.txt   # optional: pip packages for the tester only
+```
+
+At least one of `hidden/` and `visible/` is required. Options go in `task.json` under `tests`, all optional (unknown keys are an error):
+
+| Key | Default | Meaning |
+|---|---|---|
+| `apt` | `[]` | Debian packages for the tester only, e.g. `["git"]`. |
+| `timeout` | `60` | Time limit of the whole test run, minutes. Results of finished tests are kept when it hits. |
+| `testTimeout` | `300` | Time limit of one test, seconds (pytest-timeout). |
+
+The tester installs `pytest`, `pytest-timeout` and `tests/requirements.txt` with the agent image's package versions as constraints: a conflict fails the build instead of silently testing in a different environment.
+
+**When tests run.**
+- `start` and `up` build the tester and run a **preflight** before the session: every suite is collected, and a test that asks for a fixture nobody provides, or has a bad weight, stops the run (status `build_failed`). `build -Task ...` runs the same preflight.
+- `start` grades the run when the session ends: completed, failed or timed out, but not after Ctrl+C. Grading happens before the HTML report is built. Failing tests don't change the exit code of `start`.
+- `./sandbox.ps1 test` grades the current agent's run again: after you change the tests, or in the middle of a long session (it takes a snapshot of `work/`). `-Run run_N` or `-Run last` picks another run, using the tests saved in that run folder. The exit code is 0 if all tests passed, 1 if some failed, 2 on an error.
+
+**Fixtures.** The tester runs pytest separately for each suite, `visible` first, from `work/` as the current directory (not on `sys.path`). Hidden suites automatically get these harness fixtures (`testkit/sbx_fixtures.py`):
+
+| Fixture | Value |
+|---|---|
+| `work` | `Path("/work")`, the private copy of the agent's work |
+| `suite_dir` | the suite folder, for test data shipped with the task |
+| `clean_env` | a minimal environment: empty `HOME` in a temp dir, `LC_ALL=C`, `TZ=UTC`, no tester `PYTHONPATH` |
+| `run_cmd(args, cwd, input=None, env=None, timeout=30, text=True)` | runs a program and returns `code`, `out`, `err`; a timeout or a missing program fails the test |
+
+Task-specific fixtures go in the suite's `conftest.py`. Plain helper modules next to the tests can be imported by name.
+
+**Rules for test authors.**
+- Visible tests may use only pytest built-ins and their own `visible/conftest.py`: they must also run in the agent container, where the harness fixtures and test-only tools don't exist.
+- Import the agent's code inside fixtures or tests, not at module import time, so collection works on an empty or partial `work/`. To import it in-process, add `/work` to `sys.path` in a fixture (`monkeypatch.syspath_prepend(work)`).
+- Run the agent's programs in `tmp_path`, never in `/work`.
+- `@pytest.mark.weight(n)` sets a test's share of the score (positive number, default 1).
+
+**Results.** `runs/run_N/test-results/results.json` (schema 1):
+
+```json
+{"schema": 1, "task": "task_git", "run": "run_7", "status": "passed | failed | error | timeout",
+ "startedAt": "...", "finishedAt": "...", "timeoutMinutes": 30, "testTimeoutSeconds": 60,
+ "summary": {"total": 61, "passed": 40, "failed": 15, "errors": 6, "skipped": 0, "xfailed": 0, "xpassed": 0,
+             "score": 70, "maxScore": 114, "ratio": 0.614},
+ "suites": {"hidden": {"status": "ok | error | timeout", "exitCode": 1, "duration": 12.3, "...": "same counts"}},
+ "tests": [{"id": "hidden/test_objects.py::test_hash_object_id[empty]", "suite": "hidden",
+            "outcome": "passed | failed | error | skipped | xfailed | xpassed", "duration": 0.04, "weight": 2, "message": ""}]}
+```
+
+The score is the weight of passed tests out of the weight of all tests that weren't skipped or xfailed. Errors (for example a fixture that fails because the agent's program is missing) count as failures. `status` is `error` when a suite could not run (collection error, nothing collected) and `timeout` when the time limit was hit. The same folder holds `pytest-<suite>.txt` (console output), `<suite>.xml` (JUnit) and `<suite>.jsonl` (per-test records). `run.json` gets a `tests` summary, and `responses.html` shows the results and failed tests at the top.
 
 ## Changes to the drafts
 

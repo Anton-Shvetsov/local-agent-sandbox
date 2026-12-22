@@ -45,3 +45,26 @@ WORKDIR /work
 RUN HOME=/tmp claude --version \
  && if [ "$AGENT_CHROMIUM" = 1 ]; then node -e "require('playwright').chromium.launch().then(b=>b.close())"; fi
 CMD ["node", "/opt/agent.cjs"]
+
+# Tester: grades work/ with the task's tests/ (testkit/run.py). Built only for tasks with a tests/ folder; never runs
+# the model. It adds test-only tools (task.json "tests.apt", tests/requirements.txt) that the agent never gets.
+# Package versions of the agent image are kept as constraints, so the tests see the agent's environment.
+FROM agent AS tester
+USER root
+ARG TESTER_APT=
+RUN if [ -n "$TESTER_APT" ]; then \
+      apt-get update && apt-get install -y --no-install-recommends $TESTER_APT && rm -rf /var/lib/apt/lists/*; \
+    fi
+COPY tests/ /opt/tests/
+COPY testkit/ /opt/testkit/
+RUN grep -E '^[A-Za-z0-9._-]+==' /opt/installed.txt > /tmp/constraints.txt \
+ && set -- pytest pytest-timeout \
+ && if [ -f /opt/tests/requirements.txt ]; then set -- "$@" -r /opt/tests/requirements.txt; fi \
+ && python -m pip install --no-cache-dir --prefer-binary -c /tmp/constraints.txt "$@" \
+ && python -m pip check && python -m pip freeze > /opt/tester-installed.txt && rm /tmp/constraints.txt \
+ && chmod -R a+rX,a-w /opt/tests /opt/testkit \
+ && mkdir -p /mnt/work /results
+ENV PYTHONPATH=/opt/testkit
+USER node
+WORKDIR /work
+CMD ["python", "-P", "/opt/testkit/run.py"]

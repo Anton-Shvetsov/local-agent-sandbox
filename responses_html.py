@@ -229,6 +229,14 @@ header p{margin:0;color:var(--muted);font:12px/1.6 ui-monospace,Consolas,monospa
 .stats{display:flex;gap:16px;flex-wrap:wrap;margin-top:8px}
 .stat{display:flex;align-items:baseline;gap:6px;color:var(--muted);font-size:12px}
 .stat strong{color:var(--ink);font-size:14px}
+.tests{margin-top:6px;font-size:12px;color:var(--muted)}
+.tests summary{color:var(--ink)}
+.tests .passed{color:var(--green)}
+.tests .failed,.tests .error,.tests .timeout{color:var(--red)}
+.tests table{border-collapse:collapse;margin:6px 0;width:100%}
+.tests td,.tests th{border-top:1px solid var(--line);padding:3px 8px;text-align:left;vertical-align:top}
+.tests .test-list{max-height:40vh;overflow:auto}
+.tests pre{padding:2px 0;max-height:12em;overflow:auto;color:#c4cbd5}
 .workspace{display:grid;grid-template-columns:255px minmax(0,1fr);height:calc(100vh - 112px);min-height:360px}
 aside{background:var(--paper);border-right:1px solid var(--line);overflow:auto;padding:16px 10px}
 h2{font-size:15px;margin:0 0 12px}
@@ -284,7 +292,7 @@ pre{white-space:pre-wrap;overflow-wrap:anywhere;word-break:break-word;margin:0;p
 </style>
 </head>
 <body>
-<header><h1 id="title">Agent activity</h1><p id="subtitle"></p><div class="stats" id="stats"></div></header>
+<header><h1 id="title">Agent activity</h1><p id="subtitle"></p><div class="stats" id="stats"></div><details class="tests" id="tests" hidden></details></header>
 <div class="workspace">
   <aside><h2>Агенты</h2><nav class="agents" id="agents"></nav></aside>
   <main class="main">
@@ -328,6 +336,36 @@ $('title').textContent = data.run + ' / Действия агентов';
 $('subtitle').textContent = data.rows.length ? date(data.rows[0].time) + ' — ' + date(data.rows.at(-1).time) + ' UTC' : 'Сохранённые ответы модели';
 for (const [value, label] of [[data.rows.length,'Ответов модели'],[Object.keys(counts).filter(id=>id!=='unknown').length,'Агентов'],[calls,'Вызовов инструментов'],[errors,'Ошибок / неполных ответов']]) {
   const stat = node('div','stat'); stat.append(node('strong','',value),node('span','',label)); $('stats').append(stat);
+}
+if (data.tests) renderTests(data.tests);
+function renderTests(t) {
+  const s = t.summary || {};
+  const box = $('tests');
+  box.hidden = false;
+  const head = node('summary');
+  head.append(node('strong','','Тесты: '), node('span', t.status, t.status),
+    ` — пройдено ${s.passed ?? 0} из ${s.total ?? 0}, баллы ${s.score ?? 0}/${s.maxScore ?? 0}` +
+    (s.failed ? `, провалено ${s.failed}` : '') + (s.errors ? `, ошибок ${s.errors}` : '') + (s.skipped ? `, пропущено ${s.skipped}` : ''));
+  box.append(head);
+  const suites = node('table');
+  suites.append(Object.assign(node('tr'), {innerHTML: '<th>Набор</th><th>Статус</th><th>Пройдено</th><th>Провалено</th><th>Ошибок</th><th>Баллы</th><th>Время, с</th>'}));
+  for (const [name, x] of Object.entries(t.suites || {})) {
+    const tr = node('tr');
+    for (const v of [name, x.status, x.passed, x.failed, x.errors, `${x.score}/${x.maxScore}`, x.duration]) tr.append(node('td','',String(v ?? '')));
+    suites.append(tr);
+  }
+  box.append(suites);
+  const bad = (t.tests || []).filter(x => x.outcome === 'failed' || x.outcome === 'error');
+  if (bad.length) {
+    const list = node('div','test-list'), table = node('table');
+    for (const x of bad) {
+      const tr = node('tr'), td = node('td');
+      td.append(node('span', x.outcome, x.outcome + ' '), node('span','',x.id));
+      if (x.message) td.append(node('pre','',x.message));
+      tr.append(td); table.append(tr);
+    }
+    list.append(table); box.append(list);
+  }
 }
 for (const [value,label] of [['@error','Ошибки / неполные'],['@text','Сообщения'],['@thinking','Thinking'],...[...toolNames].sort().map(t=>[t,t])]) {
   const option = node('option','',label); option.value = value; $('tool').append(option);
@@ -489,6 +527,7 @@ def main():
     parser.add_argument("run", type=Path, help="Run directory or its responses directory")
     parser.add_argument("--claude-dir", type=Path, help="Claude Code log directory (default: RUN/claude)")
     parser.add_argument("-o", "--output", type=Path, help="Output HTML (default: RUN/responses.html; - for stdout)")
+    parser.add_argument("--tests", type=Path, help="Tester results.json to show in the header (default: RUN/test-results/results.json)")
     args = parser.parse_args()
     directory = args.run.resolve()
     if directory.name == "responses":
@@ -499,6 +538,12 @@ def main():
         parser.error(f"Responses directory not found: {response_dir}")
     output = args.output or run / "responses.html"
     data = collect(run, response_dir, args.claude_dir)
+    tests_path = args.tests or run / "test-results" / "results.json"
+    if tests_path.is_file():
+        try:
+            data["tests"] = json.loads(tests_path.read_text(encoding="utf-8"))
+        except ValueError as error:
+            print(f"Ignoring unreadable {tests_path}: {error}", file=sys.stderr)
     payload = json.dumps(data, ensure_ascii=False, separators=(",", ":")).replace("<", "\\u003c")
     html = PAGE.replace("__REPORT_DATA__", payload)
     if output == Path("-"):

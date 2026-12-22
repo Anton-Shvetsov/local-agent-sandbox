@@ -7,3 +7,8 @@
 !task.json
 !agents.json
 !timer.py
+!tests
+!tests/**
+!testkit
+!testkit/**
+**/__pycache__

@@ -66,6 +66,33 @@ services:
       DISABLE_AUTOUPDATER: "1"
       API_TIMEOUT_MS: "3600000"
 
+  # Grades work/ after a session (sandbox.ps1 start/test): no network, no model, a private tmpfs copy of work/.
+  # In the "test" profile, so up does not start it; sandbox.ps1 runs it with "compose run".
+  sbx-tester:
+    <<: *common
+    profiles: [test]
+    build:
+      context: "${SANDBOX_RUN_CONTEXT:-.}"
+      target: tester
+      args:
+        AGENT_GIT: "${SANDBOX_GIT:-0}"
+        AGENT_CHROMIUM: "${SANDBOX_CHROMIUM:-1}"
+        AGENT_APT: "${SANDBOX_APT:-}"
+        TESTER_APT: "${SANDBOX_TESTER_APT:-}"
+    network_mode: none
+    tmpfs: ["/tmp:mode=1777,exec", "/work:mode=0755,uid=1000,gid=1000,exec"]
+    shm_size: ${SANDBOX_SHM:-1g}
+    mem_limit: ${SANDBOX_MEMORY:-0}
+    cpus: ${SANDBOX_CPUS:-0}
+    labels:
+      org.agent-sandbox.tester: "${SANDBOX_RUN_NAME:-legacy}"
+    volumes:
+      - ${SANDBOX_WORK_DIR:-./work}:/mnt/work:ro
+      - ${SANDBOX_RESULTS_DIR:-./test-results}:/results
+    environment:
+      SANDBOX_RUN_NAME: "${SANDBOX_RUN_NAME:-legacy}"
+      SANDBOX_TASK: "${SANDBOX_TASK:-}"
+
 volumes:
   links:
   responses:

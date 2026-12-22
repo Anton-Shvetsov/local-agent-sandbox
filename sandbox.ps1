@@ -1,11 +1,13 @@
 #!/usr/bin/env pwsh
 param(
-    [ValidateSet('up','check','start','stop','logs','reset','app','validate','build')][string]$Action='up',
+    [ValidateSet('up','check','start','stop','logs','reset','app','validate','build','test')][string]$Action='up',
     [ValidateSet('low','medium','high','xhigh','max')][string]$Effort='xhigh',
     [ValidateNotNullOrEmpty()][string]$Task='Tasks/task_web',
     [ValidateRange(1,2147483647)][int]$Timer,
     [switch]$Git,
-    [ValidatePattern('^(run_[1-9][0-9]*|last|none)$')][string]$Continue
+    [ValidatePattern('^(run_[1-9][0-9]*|last|none)$')][string]$Continue,
+    # -Run for the test action. The variable has another name: PowerShell variables ignore case, and $run is used below.
+    [Alias('Run')][ValidatePattern('^(run_[1-9][0-9]*|last)$')][string]$TestRun
 )
 $ErrorActionPreference = 'Stop'
 $invocationDirectory = (Get-Location).Path
@@ -88,13 +90,13 @@ function Get-PathKind([string]$path) {
 }
 function Assert-TaskDirectory([string]$directory) {
     # Exact, case-sensitive names: a typo such as Data/ or requirements.md is an error, not silently ignored.
-    $expected = [ordered]@{ 'Task.md' = 'file'; 'task.json' = 'file'; 'requirements.txt' = 'file'; 'starter' = 'directory'; 'data' = 'directory' }
+    $expected = [ordered]@{ 'Task.md' = 'file'; 'task.json' = 'file'; 'requirements.txt' = 'file'; 'starter' = 'directory'; 'data' = 'directory'; 'tests' = 'directory' }
     $found = @()
     foreach ($item in Get-ChildItem -LiteralPath $directory -Force) {
         if ($item.Name -ceq '.DS_Store') { continue }   # macOS Finder clutter
         $kind = $null
         foreach ($name in $expected.Keys) { if ($item.Name -ceq $name) { $kind = $expected[$name] } }
-        if (!$kind) { throw "Unexpected entry in task folder: $($item.FullName). Allowed: Task.md, task.json, requirements.txt, starter/, data/" }
+        if (!$kind) { throw "Unexpected entry in task folder: $($item.FullName). Allowed: Task.md, task.json, requirements.txt, starter/, data/, tests/" }
         if ((Get-PathKind $item.FullName) -ne $kind) { throw "$($item.FullName) must be a $kind (not a symlink)" }
         $found += $item.Name
     }
@@ -104,12 +106,30 @@ function Assert-TaskDirectory([string]$directory) {
     if ($found -ccontains 'starter' -and (Get-PathKind (Join-Path $directory 'starter/data')) -ne 'none') {
         throw "starter/ must not contain data: work/data is reserved for the task's data/ folder and is not committed"
     }
+    if ($found -ccontains 'tests') {
+        # Test suites for the tester container: hidden/ (never shown to the agent), visible/ (also copied to work/tests),
+        # requirements.txt (tester-only pip packages).
+        $testsDirectory = Join-Path $directory 'tests'
+        $suites = 0
+        foreach ($item in Get-ChildItem -LiteralPath $testsDirectory -Force) {
+            if ($item.Name -ceq '.DS_Store') { continue }
+            $kind = switch -CaseSensitive ($item.Name) { 'hidden' { 'directory' } 'visible' { 'directory' } 'requirements.txt' { 'file' } default { $null } }
+            if (!$kind) { throw "Unexpected entry in tests folder: $($item.FullName). Allowed: hidden/, visible/, requirements.txt" }
+            if ((Get-PathKind $item.FullName) -ne $kind) { throw "$($item.FullName) must be a $kind (not a symlink)" }
+            if ($kind -eq 'directory') { $suites += 1 }
+        }
+        if (!$suites) { throw "$testsDirectory must contain hidden/ or visible/" }
+    }
+}
+function Get-TestSuites([string]$directory) {
+    # Suites present in a task folder, in the order the tester runs them.
+    @('visible','hidden' | Where-Object { (Get-PathKind (Join-Path $directory "tests/$_")) -eq 'directory' })
 }
 function Read-TaskConfig([string]$path) {
     $text = [IO.File]::ReadAllText($path)
     try { $config = ConvertFrom-Json -InputObject $text -AsHashtable -ErrorAction Stop } catch { throw "Invalid JSON in ${path}: $($_.Exception.Message)" }
     if ($config -isnot [Collections.IDictionary]) { throw "$path must contain a JSON object, e.g. {}" }
-    $names = 'chromium','apt','git','effort','timer','memory','cpus','shm','continue'
+    $names = 'chromium','apt','git','effort','timer','memory','cpus','shm','continue','tests'
     foreach ($key in $config.Keys) {
         if ($key -cnotin $names) { throw "Unknown key '$key' in $path. Allowed: $($names -join ', ')" }
     }
@@ -120,13 +140,29 @@ function Read-TaskConfig([string]$path) {
     foreach ($key in 'chromium','git') {
         if ($null -ne $value[$key] -and $value[$key] -isnot [bool]) { throw "$key in $path must be true or false" }
     }
-    $apt = @()
-    if ($null -ne $value.apt) {
-        if ($value.apt -isnot [Collections.IList]) { throw "apt in $path must be a list of package names" }
-        foreach ($package in $value.apt) {
-            if ($package -isnot [string] -or $package -cnotmatch '^[a-z0-9][a-z0-9.+-]*$') { throw "Bad apt package name in ${path}: $package" }
-            $apt += $package
+    $readApt = {
+        param($list, [string]$label)
+        $packages = @()
+        if ($null -ne $list) {
+            if ($list -isnot [Collections.IList]) { throw "$label in $path must be a list of package names" }
+            foreach ($package in $list) {
+                if ($package -isnot [string] -or $package -cnotmatch '^[a-z0-9][a-z0-9.+-]*$') { throw "Bad $label package name in ${path}: $package" }
+                $packages += $package
+            }
         }
+        $packages
+    }
+    $apt = @(& $readApt $value.apt 'apt')
+    $tests = $null
+    if ($null -ne $value.tests) {
+        if ($value.tests -isnot [Collections.IDictionary]) { throw "tests in $path must be an object, e.g. {`"apt`": [`"git`"], `"timeout`": 30}" }
+        $testNames = 'apt','timeout','testTimeout'
+        foreach ($key in $value.tests.Keys) {
+            if ($key -cnotin $testNames) { throw "Unknown key 'tests.$key' in $path. Allowed: $($testNames -join ', ')" }
+        }
+        $tests = @{ apt = @(& $readApt $value.tests.apt 'tests.apt'); timeout = $value.tests.timeout; testTimeout = $value.tests.testTimeout }
+        if ($null -ne $tests.timeout -and (!(& $isInteger $tests.timeout) -or $tests.timeout -lt 1 -or $tests.timeout -gt 10080)) { throw "tests.timeout in $path must be a whole number of minutes" }
+        if ($null -ne $tests.testTimeout -and (!(& $isInteger $tests.testTimeout) -or $tests.testTimeout -lt 1 -or $tests.testTimeout -gt 604800)) { throw "tests.testTimeout in $path must be a whole number of seconds" }
     }
     if ($null -ne $value.effort -and $value.effort -cnotin 'low','medium','high','xhigh','max') { throw "effort in $path must be one of low, medium, high, xhigh, max" }
     if ($null -ne $value.timer -and (!(& $isInteger $value.timer) -or $value.timer -lt 1 -or $value.timer -gt [int]::MaxValue)) { throw "timer in $path must be a whole number of minutes" }
@@ -136,6 +172,7 @@ function Read-TaskConfig([string]$path) {
     if ($null -ne $value.cpus -and (!(& $isInteger $value.cpus) -and $value.cpus -isnot [double] -and $value.cpus -isnot [decimal] -or $value.cpus -le 0)) { throw "cpus in $path must be a positive number" }
     if ($null -ne $value['continue'] -and ($value['continue'] -isnot [string] -or $value['continue'] -cnotmatch '^(run_[1-9][0-9]*|last)$')) { throw "continue in $path must be null, `"last`" or a run name like `"run_5`"" }
     $value.apt = $apt
+    $value.tests = $tests
     return $value
 }
 if ($Action -in 'up','start','build','check') {
@@ -145,6 +182,8 @@ if ($Action -in 'up','start','build','check') {
     $taskConfigSource = Join-Path $taskDirectory 'task.json'
     $requirementsSource = Join-Path $taskDirectory 'requirements.txt'
     $taskConfig = Read-TaskConfig $taskConfigSource
+    $testSuites = Get-TestSuites $taskDirectory
+    if ($taskConfig.tests -and !$testSuites) { throw "$taskConfigSource sets tests, but the task has no tests/ folder" }
     # A flag given on the command line wins over task.json, which wins over the built-in defaults.
     $continueFrom = if ($PSBoundParameters.ContainsKey('Continue')) { if ($Continue -eq 'none') { $null } else { $Continue } } else { $taskConfig['continue'] }
     $taskSettings = [pscustomobject]@{
@@ -157,6 +196,15 @@ if ($Action -in 'up','start','build','check') {
         cpus = $taskConfig.cpus
         shm = if ($taskConfig.shm) { $taskConfig.shm } else { '1g' }
         continueFrom = $continueFrom
+        # Tester settings, or $null for a task without tests/. Saved in run.json as testConfig.
+        testConfig = if ($testSuites) {
+            [pscustomobject]@{
+                suites = [string[]]$testSuites
+                apt = [string[]]@($taskConfig.tests.apt | Where-Object { $_ })
+                timeout = if ($taskConfig.tests.timeout) { [int]$taskConfig.tests.timeout } else { 60 }
+                testTimeout = if ($taskConfig.tests.testTimeout) { [int]$taskConfig.tests.testTimeout } else { 300 }
+            }
+        } else { $null }
     }
 }
 $gitGiven = $PSBoundParameters.ContainsKey('Git')
@@ -170,6 +218,7 @@ function Set-SandboxEnvironment($settings) {
     $env:SANDBOX_MEMORY = if ($settings.memory) { $settings.memory } else { '0' }
     $env:SANDBOX_CPUS = if ($settings.cpus) { [string]::Format([Globalization.CultureInfo]::InvariantCulture, '{0}', $settings.cpus) } else { '0' }
     $env:SANDBOX_SHM = if ($settings.shm) { $settings.shm } else { '1g' }
+    $env:SANDBOX_TESTER_APT = @($settings.testConfig.apt | Where-Object { $_ }) -join ' '
 }
 function Invoke-ProjectCompose {
     & docker compose -p $project @composeFiles @args
@@ -298,6 +347,7 @@ function Select-Run([string]$name) {
         $env:SANDBOX_RUN_NAME = 'legacy'
         $env:SANDBOX_WORK_DIR = './work'
         $env:SANDBOX_RUN_CONTEXT = '.'
+        $env:SANDBOX_RESULTS_DIR = './test-results'
         return
     }
     if ($name -notmatch '^run_[1-9][0-9]*$') { throw "Invalid run name: $name" }
@@ -308,6 +358,7 @@ function Select-Run([string]$name) {
     $env:SANDBOX_RUN_NAME = $name
     $env:SANDBOX_WORK_DIR = "./runs/$name/work"
     $env:SANDBOX_RUN_CONTEXT = "./runs/$name"
+    $env:SANDBOX_RESULTS_DIR = "./runs/$name/test-results"
     # A rebuild of an existing run keeps the git, Chromium, apt and limit settings it was created with.
     $metadataPath = Join-Path $run 'run.json'
     if (Test-Path -LiteralPath $metadataPath -PathType Leaf) {
@@ -341,6 +392,10 @@ function Copy-BuildInputs([string]$run) {
         $snapshot = Join-Path $run $pair[1]
         if ($pair[0] -ne $snapshot) { Copy-Item -LiteralPath $pair[0] -Destination $snapshot -Force }
     }
+    # The tester's inputs: the harness testkit and the task's test suites (only the tester stage copies them).
+    foreach ($name in 'testkit','tests') { Remove-Tree (Join-Path $run $name) }
+    $null = Copy-Tree (Join-Path $projectRoot 'testkit') (Join-Path $run 'testkit')
+    if ($taskSettings.testConfig) { $null = Copy-Tree (Join-Path $taskDirectory 'tests') (Join-Path $run 'tests') }
 }
 function Remove-Tree([string]$path) {
     # Deletes a file, symlink or directory tree. A symlink is deleted itself and never followed.
@@ -433,13 +488,16 @@ function Resolve-ContinueRun([string]$run) {
 function Copy-TaskFiles([string]$run, [string]$continueSource) {
     # Fills work/: the continued run's work/, then starter/ on top, then data/ into work/data.
     $work = Join-Path $run 'work'
-    $counts = [ordered]@{ starterFiles = 0; dataFiles = 0; dataBytes = [long]0 }
+    $counts = [ordered]@{ starterFiles = 0; visibleTestFiles = 0; dataFiles = 0; dataBytes = [long]0 }
     if ($continueSource) {
         $copied = Copy-Tree (Join-Path $continueSource 'work') $work -FromRun
         Write-Host "Continued from $(Split-Path -Leaf $continueSource): $($copied.Files) files and links"
     }
     $starter = Join-Path $taskDirectory 'starter'
     if ((Get-PathKind $starter) -eq 'directory') { $counts.starterFiles = (Copy-Tree $starter $work).Files }
+    # Visible tests go to work/tests for the agent; the tester grades with the task's own copy, not this one.
+    $visible = Join-Path $taskDirectory 'tests/visible'
+    if ((Get-PathKind $visible) -eq 'directory') { $counts.visibleTestFiles = (Copy-Tree $visible (Join-Path $work 'tests')).Files }
     $data = Join-Path $taskDirectory 'data'
     if ((Get-PathKind $data) -eq 'directory') {
         $copied = Copy-Tree $data (Join-Path $work 'data')
@@ -489,9 +547,11 @@ function Prepare-Run([string]$run) {
         memory = $taskSettings.memory
         cpus = $taskSettings.cpus
         shm = $taskSettings.shm
+        testConfig = $taskSettings.testConfig
         continuedFrom = if ($continueSource) { Split-Path -Leaf $continueSource } else { $null }
         continuedTaskSource = $continuedTaskSource
         starterFiles = $counts.starterFiles
+        visibleTestFiles = $counts.visibleTestFiles
         dataFiles = $counts.dataFiles
         dataBytes = $counts.dataBytes
         createdAt = [DateTimeOffset]::UtcNow.ToString('o')
@@ -502,12 +562,17 @@ function Prepare-Run([string]$run) {
         status = 'prepared'
         exitCode = $null
         finishedAt = $null
+        tests = $null
     }
     Save-RunMetadata (Join-Path $run 'run.json') $metadata
 }
 function Start-PreparedRun([string]$run) {
     Prepare-Run $run
-    try { Start-ProjectStack | Out-Host }
+    try {
+        Start-ProjectStack | Out-Host
+        # A broken test suite is caught now, not after the session.
+        if ($taskSettings.testConfig) { Invoke-TestPreflight }
+    }
     catch {
         $metadataPath = Join-Path $run 'run.json'
         $metadata = Get-Content -LiteralPath $metadataPath -Raw | ConvertFrom-Json
@@ -544,6 +609,14 @@ function Save-ProjectLogs([string]$dest, [string]$expectedAgentId) {
         # The helper reads the existing volumes and writes HTML to stdout.
         $containerRun = '/report/' + (Split-Path -Leaf $dest)
         $scriptPath = Join-Path $projectRoot 'responses_html.py'
+        # Only Python is needed. A rebuild of the agent image during the session (e.g. build) can drop the untagged
+        # image the container started from; then any image of this project's agent service will do.
+        $reportImage = $agent.Image
+        & docker image inspect $reportImage *> $null
+        if ($LASTEXITCODE) {
+            $reportImage = "$project-sbx-agent"
+            Write-Warning "The agent container's image is gone; building the report with $reportImage"
+        }
         $dockerArgs = @(
             'run','--rm','--network','none','--read-only','--cap-drop','ALL',
             '--security-opt','no-new-privileges:true','--user','1000:1000','--workdir','/',
@@ -555,8 +628,14 @@ function Save-ProjectLogs([string]$dest, [string]$expectedAgentId) {
         if (Test-Path -LiteralPath $eventLog -PathType Leaf) {
             $dockerArgs += @('--mount',"type=bind,source=$eventLog,target=$containerRun/events.jsonl,readonly")
         }
-        $dockerArgs += @('--entrypoint','/usr/bin/python3',$agent.Image,'-I','-B','/report-script.py',
-            $containerRun,'--claude-dir',"$containerRun/home/.claude",'-o','-')
+        $reportArgs = @()
+        $testResults = Join-Path $dest 'test-results/results.json'
+        if ((Get-PathKind $testResults) -eq 'file') {
+            $dockerArgs += @('--mount',"type=bind,source=$testResults,target=$containerRun/test-results.json,readonly")
+            $reportArgs += @('--tests',"$containerRun/test-results.json")
+        }
+        $dockerArgs += @('--entrypoint','/usr/bin/python3',$reportImage,'-I','-B','/report-script.py',
+            $containerRun,'--claude-dir',"$containerRun/home/.claude",'-o','-') + $reportArgs
         $oldEncoding = [Console]::OutputEncoding
         $writer = [IO.StreamWriter]::new($temporary,$false,$utf8)
         try {
@@ -637,8 +716,71 @@ function Remove-BuildInputs([string]$directory) {
         $path = Join-Path $directory $file
         if (Test-Path -LiteralPath $path -PathType Leaf) { Remove-Item -LiteralPath $path -Force }
     }
+    foreach ($name in 'testkit','tests','test-results') { Remove-Tree (Join-Path $directory $name) }
 }
-$sandboxVariables = 'SANDBOX_WORK_DIR','SANDBOX_RUN_NAME','SANDBOX_RUN_CONTEXT','SANDBOX_GIT','SANDBOX_CHROMIUM','SANDBOX_APT','SANDBOX_MEMORY','SANDBOX_CPUS','SANDBOX_SHM'
+function Initialize-ResultsDirectory {
+    # The folder compose mounts as /results in the tester (SANDBOX_RESULTS_DIR), created and emptied here.
+    $path = Join-Path $projectRoot $env:SANDBOX_RESULTS_DIR
+    if ((Get-PathKind $path) -eq 'none') { [void][IO.Directory]::CreateDirectory($path) }
+    Assert-RealDirectory $path
+    foreach ($entry in [IO.Directory]::GetFileSystemEntries($path)) { Remove-Tree $entry }
+    return (Get-Item -LiteralPath $path -Force).FullName
+}
+function Invoke-TestPreflight {
+    # Builds the tester and collects every suite without running it: fails on import errors and unknown fixtures.
+    $null = Initialize-ResultsDirectory
+    Invoke-ProjectCompose build sbx-tester | Out-Host
+    Invoke-ProjectCompose run --rm -T --no-deps sbx-tester python -P /opt/testkit/run.py --preflight | Out-Host
+}
+function Invoke-RunTests([string]$run) {
+    # Grades the run's work/ in the tester and records the summary as "tests" in run.json. Never throws for a test
+    # failure or a tester error: those are results. Returns the summary.
+    $metadataPath = Join-Path $run 'run.json'
+    $metadata = Get-Content -LiteralPath $metadataPath -Raw | ConvertFrom-Json
+    $testLock = [Threading.Mutex]::new($false, "Local\$project-tests")
+    $testLockTaken = $false
+    try {
+        try { $testLockTaken = $testLock.WaitOne() } catch [Threading.AbandonedMutexException] { $testLockTaken = $true }
+        $startedAt = [DateTimeOffset]::UtcNow.ToString('o')
+        $env:SANDBOX_TASK = if ($metadata.taskDirectory) { Split-Path -Leaf $metadata.taskDirectory } else { '' }
+        try {
+            $resultsDirectory = Initialize-ResultsDirectory
+            Write-Host "Running tests of $(Split-Path -Leaf $run) ($($metadata.testConfig.suites -join ', '))"
+            Invoke-ProjectCompose build sbx-tester | Out-Host
+            Invoke-ProjectCompose run --rm -T --no-deps sbx-tester | Out-Host
+            $resultsFile = Join-Path $resultsDirectory 'results.json'
+            if ((Get-PathKind $resultsFile) -ne 'file') { throw 'The tester wrote no results.json' }
+            $results = Get-Content -LiteralPath $resultsFile -Raw | ConvertFrom-Json
+            $summary = [ordered]@{
+                status = $results.status
+                total = $results.summary.total
+                passed = $results.summary.passed
+                failed = $results.summary.failed
+                errors = $results.summary.errors
+                skipped = $results.summary.skipped
+                score = $results.summary.score
+                maxScore = $results.summary.maxScore
+                ratio = $results.summary.ratio
+                results = 'test-results/results.json'
+                startedAt = $startedAt
+                finishedAt = [DateTimeOffset]::UtcNow.ToString('o')
+            }
+        } catch {
+            Write-Warning "Tests could not run: $($_.Exception.Message)"
+            $summary = [ordered]@{ status = 'error'; error = $_.Exception.Message; startedAt = $startedAt; finishedAt = [DateTimeOffset]::UtcNow.ToString('o') }
+        }
+        $metadata = Get-Content -LiteralPath $metadataPath -Raw | ConvertFrom-Json
+        $metadata | Add-Member -NotePropertyName tests -NotePropertyValue $summary -Force
+        Save-RunMetadata $metadataPath $metadata
+        if ($summary.status -eq 'error') { Write-Warning "Tests: error. See $(Join-Path $run 'test-results')" }
+        else { Write-Host "Tests: $($summary.status), $($summary.passed)/$($summary.total) passed, score $($summary.score)/$($summary.maxScore). Details: $(Join-Path $run 'test-results')" }
+        return $summary
+    } finally {
+        if ($testLockTaken) { $testLock.ReleaseMutex() }
+        $testLock.Dispose()
+    }
+}
+$sandboxVariables = 'SANDBOX_WORK_DIR','SANDBOX_RUN_NAME','SANDBOX_RUN_CONTEXT','SANDBOX_GIT','SANDBOX_CHROMIUM','SANDBOX_APT','SANDBOX_MEMORY','SANDBOX_CPUS','SANDBOX_SHM','SANDBOX_TESTER_APT','SANDBOX_RESULTS_DIR','SANDBOX_TASK'
 $previousEnvironment = @{}
 foreach ($name in $sandboxVariables) { $previousEnvironment[$name] = [Environment]::GetEnvironmentVariable($name) }
 # Actions without a task (stop, logs, app, reset, validate) use the compose defaults; Select-Run restores a run's own settings.
@@ -646,6 +788,8 @@ Set-SandboxEnvironment $(if ($taskSettings) { $taskSettings } else { [pscustomob
 $env:SANDBOX_WORK_DIR = './work'
 $env:SANDBOX_RUN_NAME = 'legacy'
 $env:SANDBOX_RUN_CONTEXT = '.'
+$env:SANDBOX_RESULTS_DIR = './test-results'
+$env:SANDBOX_TASK = ''
 $lockTaken = $false
 $launchLock = $null
 try {
@@ -660,8 +804,15 @@ try {
             Copy-BuildInputs $buildDirectory
             $env:SANDBOX_RUN_CONTEXT = "./runs/$buildName"
             Invoke-ProjectCompose build sbx-agent
+            if ($taskSettings.testConfig) {
+                $env:SANDBOX_WORK_DIR = "./runs/$buildName/work"
+                $env:SANDBOX_RESULTS_DIR = "./runs/$buildName/test-results"
+                [void][IO.Directory]::CreateDirectory((Join-Path $buildDirectory 'work'))
+                Invoke-TestPreflight
+            }
         } finally {
             Remove-BuildInputs $buildDirectory
+            Remove-Tree (Join-Path $buildDirectory 'work')
             Remove-Item -LiteralPath $buildDirectory -Force   # dot-folders count as hidden on macOS/Linux
         }
         return
@@ -755,6 +906,8 @@ try {
                 if ($metadata.status -eq 'running') { $metadata.status = 'interrupted' }
                 $metadata.finishedAt = [DateTimeOffset]::UtcNow.ToString('o')
                 Save-RunMetadata $metadataPath $metadata
+                # Grade before the report, so responses.html includes the results. Not after Ctrl+C.
+                if ($metadata.testConfig -and $metadata.status -in 'completed','timed_out','failed') { $null = Invoke-RunTests $run }
                 Save-ProjectLogs $run $agent.Id
             }
             if ($timedOut) {
@@ -767,6 +920,36 @@ try {
             if (!$agent) { throw 'No agent container. Run up first.' }
             $null = Select-Run $agent.RunName
             Invoke-ProjectCompose exec sbx-agent bash start.sh
+        }
+        'test' {
+            # Grades a run again: the current agent's run by default, or -Run run_N / last.
+            $agent = Get-ProjectAgent
+            if (!$TestRun) {
+                if (!$agent) { throw 'No agent container. Pass -Run run_N or -Run last.' }
+                $runName = $agent.RunName
+            } elseif ($TestRun -eq 'last') {
+                $runName = $null
+                $best = 0
+                foreach ($directory in Get-ChildItem -LiteralPath $runsRoot -Directory) {
+                    if ($directory.Name -notmatch '^run_([1-9][0-9]*)$' -or [long]$Matches[1] -le $best) { continue }
+                    if (!(Test-Path -LiteralPath (Join-Path $directory.FullName 'run.json') -PathType Leaf)) { continue }
+                    $best = [long]$Matches[1]
+                    $runName = $directory.Name
+                }
+                if (!$runName) { throw "No runs in $runsRoot" }
+            } else { $runName = $TestRun }
+            $testedRun = Select-Run $runName
+            if (!$testedRun) { throw 'The legacy run has no tests.' }
+            $metadataPath = Join-Path $testedRun 'run.json'
+            $metadata = if (Test-Path -LiteralPath $metadataPath -PathType Leaf) { Get-Content -LiteralPath $metadataPath -Raw | ConvertFrom-Json } else { $null }
+            if (!$metadata.testConfig -or (Get-PathKind (Join-Path $testedRun 'tests')) -ne 'directory' -or (Get-PathKind (Join-Path $testedRun 'testkit')) -ne 'directory') {
+                throw "$runName has no tests: its task had no tests/ folder, or the run predates automatic tests."
+            }
+            $summary = Invoke-RunTests $testedRun
+            # The report can be rebuilt only for the run whose logs are in the current volumes.
+            if ($agent -and $agent.RunName -eq $runName) { Save-ProjectLogs $testedRun $agent.Id }
+            if ($summary.status -eq 'error') { exit 2 }
+            if ($summary.status -ne 'passed') { exit 1 }
         }
         'stop' { Invoke-ProjectCompose stop }
         'logs' {
