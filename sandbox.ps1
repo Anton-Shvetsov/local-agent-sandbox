@@ -3,7 +3,8 @@ param(
     [ValidateSet('up','check','start','stop','logs','reset','app','validate','build')][string]$Action='up',
     [ValidateSet('low','medium','high','xhigh','max')][string]$Effort='xhigh',
     [ValidateNotNullOrEmpty()][string]$Task='Tasks/task_web',
-    [ValidateRange(1,2147483647)][int]$Timer
+    [ValidateRange(1,2147483647)][int]$Timer,
+    [switch]$Git
 )
 $ErrorActionPreference = 'Stop'
 $invocationDirectory = (Get-Location).Path
@@ -223,6 +224,11 @@ function Select-Run([string]$name) {
     $env:SANDBOX_RUN_NAME = $name
     $env:SANDBOX_WORK_DIR = "./runs/$name/work"
     $env:SANDBOX_RUN_CONTEXT = "./runs/$name"
+    # A rebuild of an existing run keeps the git setting it was created with.
+    $metadataPath = Join-Path $run 'run.json'
+    if (Test-Path -LiteralPath $metadataPath -PathType Leaf) {
+        $env:SANDBOX_GIT = if ((Get-Content -LiteralPath $metadataPath -Raw | ConvertFrom-Json).git) { '1' } else { '0' }
+    }
     return $run
 }
 function New-Run {
@@ -254,6 +260,7 @@ function Copy-BuildInputs([string]$run) {
 }
 function Prepare-Run([string]$run) {
     Copy-BuildInputs $run
+    $env:SANDBOX_GIT = if ($Git) { '1' } else { '0' }
     $metadata = [ordered]@{
         run = Split-Path -Leaf $run
         taskDirectory = $taskDirectory
@@ -265,6 +272,7 @@ function Prepare-Run([string]$run) {
         requirementsSHA256 = (Get-FileHash -LiteralPath (Join-Path $run 'requirements.txt')).Hash.ToLowerInvariant()
         effort = $Effort
         timerMinutes = $timerMinutes
+        git = [bool]$Git
         createdAt = [DateTimeOffset]::UtcNow.ToString('o')
         startedAt = $null
         deadlineUnix = $null
@@ -381,6 +389,9 @@ function Initialize-Run([switch]$NewSession) {
                 return $run
             }
             if (!$NewSession) {
+                if ($PSBoundParameters.ContainsKey('Git') -and $env:SANDBOX_GIT -ne $(if ($Git) { '1' } else { '0' })) {
+                    throw "$(Split-Path -Leaf $run) was created $(if ($Git) { 'without' } else { 'with' }) -Git. Use start for a new run with a different git setting."
+                }
                 Start-ProjectStack | Out-Host
                 return $run
             }
@@ -405,6 +416,8 @@ function Remove-BuildInputs([string]$directory) {
 $previousWorkDir = $env:SANDBOX_WORK_DIR
 $previousRunName = $env:SANDBOX_RUN_NAME
 $previousRunContext = $env:SANDBOX_RUN_CONTEXT
+$previousGit = $env:SANDBOX_GIT
+$env:SANDBOX_GIT = if ($Git) { '1' } else { '0' }
 $env:SANDBOX_WORK_DIR = './work'
 $env:SANDBOX_RUN_NAME = 'legacy'
 $env:SANDBOX_RUN_CONTEXT = '.'
@@ -454,6 +467,9 @@ try {
                 throw 'Built task or requirements differ from the run snapshot'
             }
             Invoke-ProjectCompose cp 'sbx-agent:/opt/installed.txt' (Join-Path $run 'installed.txt')
+            & docker compose -p $project @composeFiles exec -T sbx-agent sh -c 'command -v git' | Out-Null
+            if ([bool]$metadata.git -ne ($LASTEXITCODE -eq 0)) { throw "git in the agent image does not match the run setting (git: $($metadata.git))" }
+            if ($metadata.git) { Invoke-ProjectCompose exec -T sbx-agent git -C /work init -q | Out-Host }
             $agent = Get-ProjectAgent
             $startedAt = [DateTimeOffset]::UtcNow
             $metadata.startedAt = $startedAt.ToString('o')
@@ -469,6 +485,9 @@ try {
             try {
                 [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
                 $prompt = "Read $taskPath. Coordinate the worker subagents through all stages. Work in /work."
+                if ($metadata.git) {
+                    $prompt += ' /work is a git repository and git is available to workers (local only: there is no remote and no network). Have workers commit their changes with descriptive messages after each completed stage, and make a final commit before the report. Keep generated dependencies and caches out of commits with a .gitignore.'
+                }
                 $command = @('claude')
                 if ($PSBoundParameters.ContainsKey('Timer')) {
                     $deadline = $metadata.deadlineUnix
@@ -603,4 +622,5 @@ try {
     $env:SANDBOX_WORK_DIR = $previousWorkDir
     $env:SANDBOX_RUN_NAME = $previousRunName
     $env:SANDBOX_RUN_CONTEXT = $previousRunContext
+    $env:SANDBOX_GIT = $previousGit
 }

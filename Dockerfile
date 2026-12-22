@@ -23,6 +23,13 @@ RUN python -m pip install --no-cache-dir --prefer-binary -r /opt/requirements.tx
  && python -m pip check && python -m pip freeze > /opt/installed.txt \
  && if python -c 'import importlib.util; raise SystemExit(importlib.util.find_spec("playwright") is None)'; then PLAYWRIGHT_SKIP_BROWSER_GC=1 python -m playwright install chromium --only-shell; fi \
  && chmod -R a+rX /ms-playwright
+# git comes with the base image. sandbox.ps1 -Git keeps it (local commits only: the agent has no network); otherwise it is removed.
+ARG AGENT_GIT=0
+RUN if [ "$AGENT_GIT" = 1 ]; then \
+      printf '[user]\n\tname = sandbox-agent\n\temail = agent@sandbox.local\n[init]\n\tdefaultBranch = main\n[safe]\n\tdirectory = /work\n' > /etc/gitconfig; \
+    else \
+      apt-get purge -y git && ! command -v git; \
+    fi
 COPY --chmod=0444 TASK.md /TASK.md
 COPY agent.cjs agents.json timer.py /opt/
 USER node

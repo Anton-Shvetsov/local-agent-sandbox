@@ -80,6 +80,13 @@ Tasks live in [Tasks](Tasks/). Each folder must contain `Task.md` with instructi
 ./sandbox.ps1 start -Task ./Tasks/task_game -Effort xhigh
 ```
 
+To let the agent commit its work with git (local only), add `-Git`; to set a time budget in minutes, add `-Timer`. Both are optional and can be combined:
+
+```powershell
+./sandbox.ps1 start -Task ./Tasks/task_game -Git
+./sandbox.ps1 start -Task ./Tasks/task_game -Effort xhigh -Timer 30 -Git
+```
+
 When the current task finishes, run `start` again with the parameters you want. The script saves the HTML report of the previous run, prepares the next `runs/run_N` folder and builds a clean environment from it. A second launch is refused while the agent is working. `./sandbox.ps1 build -Task ./Tasks/task_game` test-builds the selected task in a temporary context without recreating containers.
 
 If the web app is running, open `http://APP_HOSTNAME:APP_HOST_PORT` with the values from `.env`; `up` and `start` print the exact address. Inside the container the app always listens on 3000, as the task requires; only the host side differs. If the agent stopped it, run `./sandbox.ps1 app` in another terminal. For the terminal game the same command starts the game interactively. Open the generated site in a separate browser profile with no signed-in accounts, and clear its site data between runs: every run uses the same address, so localStorage, IndexedDB and service workers of the previous app would otherwise carry over. A `*.localhost` name such as the default `sandbox.localhost` keeps its cookies apart from apps you open as plain `localhost` (cookies ignore the port). Chrome and Firefox resolve `*.localhost` to this machine by themselves; if a browser does not, use `http://127.0.0.1:APP_HOST_PORT`. The container's network restrictions do not apply to the host browser.
@@ -146,6 +153,8 @@ Strata runs with VISION=off. A request with a PNG returns HTTP 400. Screenshots 
 By default `start` passes xhigh. For another level run, for example, `./sandbox.ps1 start -Effort high`. Available: low, medium, high, xhigh and max. The [Claude Code option](https://code.claude.com/docs/en/cli-reference) applies to the session; the proxy passes `output_config.effort` to Strata for all of its requests. high and xhigh were tested. The server may map different values to the same mode. A distinct reasoning depth per level is not confirmed.
 
 The optional `-Timer` parameter sets a total time budget in whole minutes for any task, e.g. `./sandbox.ps1 start -Task ./Tasks/task_game -Timer 30`. The clock starts when Claude Code starts. The coordinator receives the deadline and a Bash command to check the remaining seconds through a worker, passes them to all workers and plans work leaving time for verification and the report. At the deadline the Claude Code process and its children are killed, logs are saved and the script returns exit code 124. The container keeps running. Without `-Timer` no time budget is added.
+
+The optional `-Git` switch gives the agent git, e.g. `./sandbox.ps1 start -Task ./Tasks/task_game -Git`. The agent image keeps git with the identity `sandbox-agent <agent@sandbox.local>`, `/work` is initialised as a repository on branch `main`, and the coordinator is told to have workers commit after each stage. Commits are local only: the agent has no network and no credentials, so nothing is pushed. To get the history on the host, use `git clone ./runs/run_N/work` or `git fetch ./runs/run_N/work`. Without `-Git`, git is removed from the agent image. The setting is saved as `git` in `run.json`, and `up` on an existing run keeps it. Note: a `runs/run_N/work/.git` folder makes this repository record `work/` as an embedded repository (a commit pointer, not the files), so deal with it before committing the run folder.
 
 During a run, Claude Code events are written to `runs/run_N/events.jsonl`, except the intermediate `thinking_tokens` counters. Proxy responses and Claude Code logs are stored in Docker volumes. When the task finishes, on `./sandbox.ps1 logs` and before a reset, a separate temporary container reads both volumes and the event file read-only and builds `responses.html` in the run folder. Raw logs stay in Docker until the volumes are reset. If report generation fails, the previous HTML and the volumes are kept. Authorization headers are not written to the response log.
 

@@ -30,7 +30,7 @@ services:
 
   sbx-agent:
     <<: *common
-    build: {context: "${SANDBOX_RUN_CONTEXT:-.}", target: agent}
+    build: {context: "${SANDBOX_RUN_CONTEXT:-.}", target: agent, args: {AGENT_GIT: "${SANDBOX_GIT:-0}"}}
     depends_on:
       sbx-model-relay: {condition: service_healthy}
     network_mode: none
