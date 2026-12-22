@@ -6,6 +6,8 @@ param(
     [ValidateRange(1,2147483647)][int]$Timer,
     [switch]$Git,
     [ValidatePattern('^(run_[1-9][0-9]*|last|none)$')][string]$Continue,
+    # -Agent picks the role of the main session. The variable has another name: $agent is used below.
+    [Alias('Agent')][ValidateSet('coordinator','solo')][string]$AgentRole,
     # -Run for the test action. The variable has another name: PowerShell variables ignore case, and $run is used below.
     [Alias('Run')][ValidatePattern('^(run_[1-9][0-9]*|last)$')][string]$TestRun
 )
@@ -129,7 +131,7 @@ function Read-TaskConfig([string]$path) {
     $text = [IO.File]::ReadAllText($path)
     try { $config = ConvertFrom-Json -InputObject $text -AsHashtable -ErrorAction Stop } catch { throw "Invalid JSON in ${path}: $($_.Exception.Message)" }
     if ($config -isnot [Collections.IDictionary]) { throw "$path must contain a JSON object, e.g. {}" }
-    $names = 'chromium','apt','git','effort','timer','memory','cpus','shm','continue','tests'
+    $names = 'chromium','apt','git','effort','timer','memory','cpus','shm','continue','agent','tests'
     foreach ($key in $config.Keys) {
         if ($key -cnotin $names) { throw "Unknown key '$key' in $path. Allowed: $($names -join ', ')" }
     }
@@ -164,6 +166,7 @@ function Read-TaskConfig([string]$path) {
         if ($null -ne $tests.timeout -and (!(& $isInteger $tests.timeout) -or $tests.timeout -lt 1 -or $tests.timeout -gt 10080)) { throw "tests.timeout in $path must be a whole number of minutes" }
         if ($null -ne $tests.testTimeout -and (!(& $isInteger $tests.testTimeout) -or $tests.testTimeout -lt 1 -or $tests.testTimeout -gt 604800)) { throw "tests.testTimeout in $path must be a whole number of seconds" }
     }
+    if ($null -ne $value.agent -and $value.agent -cnotin 'coordinator','solo') { throw "agent in $path must be `"coordinator`" or `"solo`"" }
     if ($null -ne $value.effort -and $value.effort -cnotin 'low','medium','high','xhigh','max') { throw "effort in $path must be one of low, medium, high, xhigh, max" }
     if ($null -ne $value.timer -and (!(& $isInteger $value.timer) -or $value.timer -lt 1 -or $value.timer -gt [int]::MaxValue)) { throw "timer in $path must be a whole number of minutes" }
     foreach ($key in 'memory','shm') {
@@ -190,6 +193,7 @@ if ($Action -in 'up','start','build','check') {
         effort = if ($PSBoundParameters.ContainsKey('Effort')) { $Effort } elseif ($taskConfig.effort) { $taskConfig.effort } else { 'xhigh' }
         timer = if ($PSBoundParameters.ContainsKey('Timer')) { $Timer } elseif ($taskConfig.timer) { [int]$taskConfig.timer } else { $null }
         git = if ($PSBoundParameters.ContainsKey('Git')) { [bool]$Git } else { [bool]$taskConfig.git }
+        agent = if ($PSBoundParameters.ContainsKey('AgentRole')) { $AgentRole } elseif ($taskConfig.agent) { $taskConfig.agent } else { 'coordinator' }
         chromium = [bool]$taskConfig.chromium
         apt = [string[]]$taskConfig.apt
         memory = $taskConfig.memory
@@ -542,6 +546,7 @@ function Prepare-Run([string]$run) {
         effort = $taskSettings.effort
         timerMinutes = $taskSettings.timer
         git = $taskSettings.git
+        agent = $taskSettings.agent
         chromium = $taskSettings.chromium
         apt = @($taskSettings.apt)
         memory = $taskSettings.memory
@@ -867,18 +872,31 @@ try {
             $timedOut = $false
             try {
                 [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
-                $prompt = "Read $taskPath. Coordinate the worker subagents through all stages. Work in /work."
+                # A run.json from before the agent setting has no agent entry; those runs always used the coordinator.
+                $agentRole = if ($metadata.agent) { [string]$metadata.agent } else { 'coordinator' }
+                $solo = $agentRole -eq 'solo'
+                $prompt = if ($solo) { "Read $taskPath. Do all the work yourself; there are no subagents. Work in /work." } else { "Read $taskPath. Coordinate the worker subagents through all stages. Work in /work." }
                 if ($metadata.git) {
-                    $prompt += ' /work is a git repository and git is available to workers (local only: there is no remote and no network). Have workers commit their changes with descriptive messages after each completed stage, and make a final commit before the report. Keep generated dependencies and caches out of commits with a .gitignore.'
+                    $prompt += if ($solo) {
+                        ' /work is a git repository and git is available (local only: there is no remote and no network). Commit your changes with descriptive messages after each completed stage, and make a final commit before the report. Keep generated dependencies and caches out of commits with a .gitignore.'
+                    } else {
+                        ' /work is a git repository and git is available to workers (local only: there is no remote and no network). Have workers commit their changes with descriptive messages after each completed stage, and make a final commit before the report. Keep generated dependencies and caches out of commits with a .gitignore.'
+                    }
                 }
                 $command = @('claude')
                 if ($timerMinutes) {
                     $deadline = $metadata.deadlineUnix
                     $remainingCommand = 'echo $(( {0} - $(date +%s) ))' -f $deadline
-                    $prompt += " You have $timerMinutes minutes of wall-clock time for the entire task, including design, implementation, testing and the final report. Your session and its subprocesses will be forcibly terminated at the deadline, Unix timestamp $deadline. To check remaining time in seconds, ask a worker to run this Bash command: ``$remainingCommand``. A zero or negative result means the time budget has expired. Pass the same deadline and command to all workers. Check the remaining time before each stage and during long work. Budget time for verification and complete the final report before the deadline, honestly documenting any unfinished work."
+                    $prompt += " You have $timerMinutes minutes of wall-clock time for the entire task, including design, implementation, testing and the final report. Your session and its subprocesses will be forcibly terminated at the deadline, Unix timestamp $deadline."
+                    $prompt += if ($solo) {
+                        " To check remaining time in seconds, run this Bash command: ``$remainingCommand``. A zero or negative result means the time budget has expired. Check the remaining time before each stage and during long work."
+                    } else {
+                        " To check remaining time in seconds, ask a worker to run this Bash command: ``$remainingCommand``. A zero or negative result means the time budget has expired. Pass the same deadline and command to all workers. Check the remaining time before each stage and during long work."
+                    }
+                    $prompt += ' Budget time for verification and complete the final report before the deadline, honestly documenting any unfinished work.'
                     $command = @('python','/opt/timer.py',[string]$deadline,'claude')
                 }
-                $command += @('-p','--effort',$effortLevel,'--agents','/opt/agents.json','--agent','coordinator','--dangerously-skip-permissions','--verbose','--output-format','stream-json',$prompt)
+                $command += @('-p','--effort',$effortLevel,'--agents','/opt/agents.json','--agent',$agentRole,'--dangerously-skip-permissions','--verbose','--output-format','stream-json',$prompt)
                 & docker compose -p $project @composeFiles exec -T -e "ANTHROPIC_CUSTOM_HEADERS=X-Model-Effort: $effortLevel" sbx-agent @command | ForEach-Object {
                     $line = $_
                     $event = $null

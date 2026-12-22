@@ -81,7 +81,7 @@ Tasks live in [Tasks](Tasks/). `-Task` takes the path to a task folder; the defa
 ./sandbox.ps1 start -Task ./Tasks/task_game -Effort xhigh
 ```
 
-To let the agent commit its work with git (local only), add `-Git`; to set a time budget in minutes, add `-Timer`. Both are optional and can be combined. A task can also set them as defaults in its `task.json`; a flag given on the command line wins:
+To let the agent commit its work with git (local only), add `-Git`; to set a time budget in minutes, add `-Timer`; to have the main session do the work itself instead of delegating to workers, add `-Agent solo` (see [Coordinator and workers](#coordinator-and-workers)). All are optional and can be combined. A task can also set them as defaults in its `task.json`; a flag given on the command line wins:
 
 ```powershell
 ./sandbox.ps1 start -Task ./Tasks/task_game -Git
@@ -110,6 +110,7 @@ Any other name in the folder is an error, so typos like `Data/` or the old `requ
 | `apt` | `[]` | Extra Debian packages, e.g. `["graphviz", "libpq-dev"]`, installed before the pip packages. |
 | `git` | `false` | Same as `-Git`. |
 | `effort` | `"xhigh"` | Same as `-Effort`. |
+| `agent` | `"coordinator"` | Same as `-Agent`: `"coordinator"` (delegates to workers) or `"solo"` (works directly, no subagents). |
 | `timer` | none | Same as `-Timer`, whole minutes. |
 | `memory` | no limit | Memory limit of the agent container, e.g. `"8g"` (units `k`, `m`, `g`). |
 | `cpus` | no limit | CPU limit, e.g. `4` or `1.5`. |
@@ -143,7 +144,7 @@ runs/run_2/
   Dockerfile, compose.yaml, compose.tailscale.yaml, .dockerignore
   run.env          # settings snapshot, token redacted
   agent.cjs, relay.cjs, timer.py
-  agents.json      # coordinator and worker roles
+  agents.json      # coordinator, worker and solo roles
   run.json         # parameters, image, times, deadline, status and the test summary
   events.jsonl     # Claude Code events
   responses.html   # self-contained HTML report of agent activity
@@ -226,6 +227,8 @@ The score is the weight of passed tests out of the weight of all tests that were
 ## Coordinator and workers
 
 The task, app UI, agent communication and reports are in English. The main session runs with `--agents /opt/agents.json --agent coordinator`. Its [profile](agents.json) allows Agent(worker), Read, Glob and Grep. Separate worker calls handle the idea, the implementation and independent verification. Only workers have Write, Edit and Bash. All of them use the same model and a shared /work. The coordinator checks results and requests fixes. See the [Claude Code docs](https://code.claude.com/docs/en/sub-agents).
+
+With `-Agent solo` (or `"agent": "solo"` in `task.json`) the main session runs with `--agent solo` instead: Read, Write, Edit, Glob, Grep and Bash, no Agent tool, and a start prompt that tells it to do the work itself (the git and timer instructions are worded for it, not for workers). The task's `Task.md` should not ask for delegation then. The role is saved as `agent` in `run.json`; runs from before this setting have no entry and used the coordinator.
 
 `check` asks the coordinator to delegate writing a probe file and looks for an Agent call in the event stream. The real task is not run. These roles control Claude Code's tools; the boundary to the host is enforced by Docker.
 

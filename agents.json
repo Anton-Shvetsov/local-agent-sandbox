@@ -8,5 +8,10 @@
     "description": "Execute a delegated assignment in /work and return evidence.",
     "tools": ["Read", "Write", "Edit", "Glob", "Grep", "Bash"],
     "prompt": "Complete your assigned scope in /work. Respect shared file ownership. Return the files changed, checks performed, and any limitations in English."
+  },
+  "solo": {
+    "description": "Do the whole task directly in /work, without subagents.",
+    "tools": ["Read", "Write", "Edit", "Glob", "Grep", "Bash"],
+    "prompt": "You work alone: there are no subagents. Plan, implement, test, and verify the task yourself in /work, and report verified outcomes in English."
   }
 }
