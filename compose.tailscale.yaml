@@ -1,0 +1,82 @@
+# Overlay for MODEL_ROUTE=tailscale in .env (sandbox.ps1 adds it with a second -f).
+# The model server is reached through this project's own outbound-only Tailscale node.
+#
+#   sbx-agent (no network) --unix socket--> sbx-model-relay --sbx-egress (internal)--> sbx-ts-egress --sbx-uplink--> tailnet
+#   host 127.0.0.1:APP_HOST_PORT --> sbx-app-port --unix socket--> app inside sbx-agent
+#
+# sbx-model-relay has no direct internet: its only network is internal and shared with the sidecar.
+# Docker does not publish ports of containers on internal-only networks, so the app port
+# moves to the small sbx-app-port forwarder.
+
+services:
+  sbx-model-relay:
+    environment:
+      RELAY_ROLE: api
+      MODEL_PROXY: http://sbx-ts-egress:1055
+    ports: !reset []
+    networks: [sbx-egress]
+
+  sbx-app-port:
+    init: true
+    user: "1000:1000"
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    read_only: true
+    tmpfs: ["/tmp:mode=1777"]
+    build: {context: "${SANDBOX_RUN_CONTEXT:-.}", target: relay}
+    environment:
+      RELAY_ROLE: web
+    volumes: [links:/links]
+    ports: ["127.0.0.1:${APP_HOST_PORT:?set APP_HOST_PORT in .env}:3000"]
+    healthcheck:
+      test: ["CMD", "node", "-e", "require('net').connect(3000,'127.0.0.1',()=>process.exit(0)).on('error',()=>process.exit(1))"]
+      interval: 3s
+      timeout: 2s
+      retries: 10
+
+  sbx-ts-egress:
+    # Official image v1.106.6, same digest as the existing macmini-ts-test setup.
+    image: tailscale/tailscale@sha256:b6f00ab1c0a8423591e587847c58ac21f64c043fc644a161a7f85791dbd94f45
+    init: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    read_only: true
+    tmpfs: ["/tmp", "/run"]
+    environment:
+      TS_HOSTNAME: ${TAILSCALE_HOSTNAME:?set TAILSCALE_HOSTNAME in .env}
+      TS_STATE_DIR: /var/lib/tailscale
+      TS_USERSPACE: "true"
+      TS_AUTH_ONCE: "true"
+      TS_ACCEPT_DNS: "false"
+      # shields-up: the node accepts no incoming connections from the tailnet.
+      TS_EXTRA_ARGS: --accept-routes=false --shields-up
+      TS_TAILSCALED_EXTRA_ARGS: --no-logs-no-support
+      TS_OUTBOUND_HTTP_PROXY_LISTEN: 0.0.0.0:1055
+      HTTP_PROXY: ""
+      HTTPS_PROXY: ""
+      ALL_PROXY: ""
+      http_proxy: ""
+      https_proxy: ""
+      all_proxy: ""
+    volumes: [tailscale-state:/var/lib/tailscale]
+    networks: [sbx-uplink, sbx-egress]
+    sysctls:
+      net.ipv6.conf.all.disable_ipv6: "1"
+      net.ipv6.conf.default.disable_ipv6: "1"
+    # Healthy once the proxy listens; tailnet login is handled by sandbox.ps1.
+    healthcheck:
+      test: ["CMD", "nc", "-z", "127.0.0.1", "1055"]
+      interval: 3s
+      timeout: 2s
+      retries: 20
+
+networks:
+  sbx-egress:
+    internal: true
+  sbx-uplink: {}
+
+volumes:
+  # Kept across "reset" (down -v) so the node logs in only once.
+  tailscale-state:
+    external: true
+    name: agent-sandbox-tailscale-state

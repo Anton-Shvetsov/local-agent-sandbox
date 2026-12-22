@@ -1,0 +1,31 @@
+# Secrets
+.env
+
+# Run folders are kept: the generated project (work/), task, requirements, installed.txt,
+# run.env (token redacted), run.json and the responses.html report.
+# Raw logs are not: Claude Code events and session logs, raw model responses and thinking.
+runs/*/events.jsonl
+runs/*/responses/
+runs/*/claude/
+*.log
+
+# Temporary folders of "check" and "build".
+runs/smoke/
+runs/.build-*/
+
+# Dependencies and caches the agent may create inside work/: not results, and large.
+node_modules/
+.venv/
+venv/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+__pycache__/
+*.pyc
+
+# Legacy work folder (SANDBOX_WORK_DIR default) and ad-hoc report folders from "logs".
+/work/
+/logs-*/
+
+# OS clutter.
+.DS_Store

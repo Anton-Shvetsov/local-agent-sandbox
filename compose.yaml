@@ -1,0 +1,63 @@
+name: agent-sandbox
+x-common: &common
+  init: true
+  user: "1000:1000"
+  cap_drop: [ALL]
+  security_opt: ["no-new-privileges:true"]
+  read_only: true
+  tmpfs: ["/tmp:mode=1777"]
+
+services:
+  sbx-model-relay:
+    <<: *common
+    build: {context: "${SANDBOX_RUN_CONTEXT:-.}", target: relay}
+    volumes: [links:/links, responses:/home/node]
+    environment:
+      MODEL_HOST: ${MODEL_HOST:?set MODEL_HOST in .env}
+      MODEL_PORT: ${MODEL_PORT:?set MODEL_PORT in .env}
+      MODEL_NAME: ${MODEL_NAME:?set MODEL_NAME in .env}
+      MODEL_TEMPERATURE: ${MODEL_TEMPERATURE:?set MODEL_TEMPERATURE in .env}
+      MODEL_TOP_P: ${MODEL_TOP_P:?set MODEL_TOP_P in .env}
+      MODEL_TEMPERATURE_NO_THINKING: ${MODEL_TEMPERATURE_NO_THINKING:?set MODEL_TEMPERATURE_NO_THINKING in .env}
+      MODEL_TOP_P_NO_THINKING: ${MODEL_TOP_P_NO_THINKING:?set MODEL_TOP_P_NO_THINKING in .env}
+      MODEL_TOP_K: ${MODEL_TOP_K:?set MODEL_TOP_K in .env}
+    ports: ["127.0.0.1:${APP_HOST_PORT:?set APP_HOST_PORT in .env}:3000"]
+    healthcheck:
+      test: ["CMD", "node", "-e", "require('net').connect('/links/api',()=>process.exit(0))"]
+      interval: 3s
+      timeout: 2s
+      retries: 10
+
+  sbx-agent:
+    <<: *common
+    build: {context: "${SANDBOX_RUN_CONTEXT:-.}", target: agent}
+    depends_on:
+      sbx-model-relay: {condition: service_healthy}
+    network_mode: none
+    shm_size: 1gb
+    labels:
+      org.agent-sandbox.run: "${SANDBOX_RUN_NAME:-legacy}"
+    volumes:
+      - ${SANDBOX_WORK_DIR:-./work}:/work
+      - claude-home:/home/node
+      - links:/links
+    environment:
+      CLAUDE_CONFIG_DIR: /home/node/.claude
+      AGENT_API_PORT: ${AGENT_API_PORT:?set AGENT_API_PORT in .env}
+      ANTHROPIC_BASE_URL: http://127.0.0.1:${AGENT_API_PORT:?set AGENT_API_PORT in .env}
+      ANTHROPIC_AUTH_TOKEN: local
+      ANTHROPIC_MODEL: &model ${MODEL_NAME:?set MODEL_NAME in .env}
+      ANTHROPIC_DEFAULT_OPUS_MODEL: *model
+      ANTHROPIC_DEFAULT_SONNET_MODEL: *model
+      ANTHROPIC_DEFAULT_HAIKU_MODEL: *model
+      CLAUDE_CODE_SUBAGENT_MODEL: *model
+      CLAUDE_CODE_MAX_CONTEXT_TOKENS: ${MODEL_CONTEXT_TOKENS:?set MODEL_CONTEXT_TOKENS in .env}
+      CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1"
+      CLAUDE_CODE_ATTRIBUTION_HEADER: "0"
+      DISABLE_AUTOUPDATER: "1"
+      API_TIMEOUT_MS: "3600000"
+
+volumes:
+  links:
+  responses:
+  claude-home:
