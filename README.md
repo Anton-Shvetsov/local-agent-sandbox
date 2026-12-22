@@ -74,18 +74,53 @@ Run `check` on first launch or after changes. It needs `APP_HOST_PORT` to be fre
 ./sandbox.ps1 start -Task ./Tasks/task_web
 ```
 
-Tasks live in [Tasks](Tasks/). Each folder must contain `Task.md` with instructions in English and `requirements.md` with Python packages in pip format. `-Task` takes the path to a task folder; the default is `Tasks/task_web`. For the terminal game:
+Tasks live in [Tasks](Tasks/). `-Task` takes the path to a task folder; the default is `Tasks/task_web`. See [Task folders](#task-folders) for what a folder contains. For the terminal game:
 
 ```powershell
 ./sandbox.ps1 start -Task ./Tasks/task_game -Effort xhigh
 ```
 
-To let the agent commit its work with git (local only), add `-Git`; to set a time budget in minutes, add `-Timer`. Both are optional and can be combined:
+To let the agent commit its work with git (local only), add `-Git`; to set a time budget in minutes, add `-Timer`. Both are optional and can be combined. A task can also set them as defaults in its `task.json`; a flag given on the command line wins:
 
 ```powershell
 ./sandbox.ps1 start -Task ./Tasks/task_game -Git
 ./sandbox.ps1 start -Task ./Tasks/task_game -Effort xhigh -Timer 30 -Git
 ```
+
+## Task folders
+
+```text
+Tasks/<name>/
+  Task.md            # instructions for the agent, in English (required)
+  task.json          # options below (required; {} is valid)
+  requirements.txt   # Python packages in pip format (required; may be empty)
+  starter/           # optional: copied into the root of work/, committed with the run
+  data/              # optional: copied to work/data/, not committed (datasets, databases)
+```
+
+Any other name in the folder is an error, so typos like `Data/` or the old `requirements.md` are caught. `starter/` must not contain `data`, and neither folder may contain symlinks. `Task.md` should tell the agent about `/work/data` and the starter code; the harness prompt does not mention them.
+
+`task.json` keys, all optional; unknown keys are an error:
+
+| Key | Default | Meaning |
+|---|---|---|
+| `chromium` | `false` | Install Playwright's Chromium (Node.js and, if `playwright` is in requirements.txt, Python). |
+| `apt` | `[]` | Extra Debian packages, e.g. `["graphviz", "libpq-dev"]`, installed before the pip packages. |
+| `git` | `false` | Same as `-Git`. |
+| `effort` | `"xhigh"` | Same as `-Effort`. |
+| `timer` | none | Same as `-Timer`, whole minutes. |
+| `memory` | no limit | Memory limit of the agent container, e.g. `"8g"` (units `k`, `m`, `g`). |
+| `cpus` | no limit | CPU limit, e.g. `4` or `1.5`. |
+| `shm` | `"1g"` | Size of `/dev/shm` (Chromium and PyTorch data loaders use it). |
+| `continue` | `null` | Start `work/` from an earlier run: `"run_5"` or `"last"`. See below. |
+
+The image options (`chromium`, `apt`) and limits are saved in `run.json`, and `up` on an existing run keeps them. Docker Desktop's own VM size (Settings → Resources) still caps memory and CPUs.
+
+### Continuing an earlier run
+
+With `"continue": "run_5"`, or `-Continue run_5` on the command line, the new run's `work/` begins as a copy of `runs/run_5/work`. One task builds something and a later task fixes or extends it. `"last"` means the newest run whose session started (prepared and failed builds are skipped); `-Continue none` starts empty even if `task.json` says otherwise. The flag applies only when a new run is created: by `start`, or by `up` when there is no run yet.
+
+`work/` is filled in this order: the earlier run's `work/` → `starter/` on top (e.g. new failing tests or a bug report; a file with the same name replaces the old one) → `data/` into `work/data`. Everything is copied, including `.git` (with git enabled, the history continues), `work/data` and dependency folders such as `node_modules`. The earlier work was written by the agent, so the copy never follows symlinks: links are recreated as links with the same target, and FIFOs and other special files are skipped. `run.json` records `continuedFrom` (the actual run name, also when `last` was used) and that run's `taskSource`.
 
 When the current task finishes, run `start` again with the parameters you want. The script saves the HTML report of the previous run, prepares the next `runs/run_N` folder and builds a clean environment from it. A second launch is refused while the agent is working. `./sandbox.ps1 build -Task ./Tasks/task_game` test-builds the selected task in a temporary context without recreating containers.
 
@@ -97,8 +132,9 @@ Each new run automatically gets a folder in [runs](runs/), for example:
 
 ```text
 runs/run_2/
-  work/            # project files, mounted as /work
+  work/            # project files, mounted as /work (starts with the task's starter/ and data/)
   TASK.md          # the selected task
+  task.json        # the selected task options
   requirements.txt # the selected Python dependencies
   installed.txt    # Python package versions actually installed
   Dockerfile, compose.yaml, compose.tailscale.yaml, .dockerignore
@@ -110,7 +146,7 @@ runs/run_2/
   responses.html   # self-contained HTML report of agent activity
 ```
 
-In git (see `.gitignore`), run folders are kept: the generated project, inputs, `run.json`, `run.env` and `responses.html`. Raw logs are not: `events.jsonl`, and in older runs `responses/` and `claude/`. Neither are dependency and cache folders the agent creates in `work/` (`node_modules`, `.venv`, ...) or `*.log` files. The HTML report already contains the agent activity, including prompts and thinking, so check it before publishing a repository.
+In git (see `.gitignore`), run folders are kept: the generated project, inputs, `run.json`, `run.env` and `responses.html`. Raw logs are not: `events.jsonl`, and in older runs `responses/` and `claude/`. Neither is `work/data/`, the copy of the task's data. Neither are dependency and cache folders the agent creates in `work/` (`node_modules`, `.venv`, ...) or `*.log` files. The HTML report already contains the agent activity, including prompts and thinking, so check it before publishing a repository.
 
 `runs/run_1` holds a finished run started before the switch to this layout, including the project, inputs and original logs. Run code from `work` inside the container. `./sandbox.ps1 logs` creates or refreshes the HTML report of the current run, including while the agent is working. The report and events may contain prompts and code.
 
@@ -119,7 +155,7 @@ In git (see `.gitignore`), run folders are kept: the generated project, inputs, 
 
 ## Changes to the drafts
 
-- Only the current run's `runs/run_N/work` is mounted from the host. Don't keep personal files there. The script first collects build inputs in the run folder, then Docker uses that folder as the build context. The selected task is always baked into the image as `/TASK.md` with mode 0444. Build files are limited by `.dockerignore`. Changes to the source folders in Tasks apply to later runs.
+- Only the current run's `runs/run_N/work` is mounted from the host. Don't keep personal files there. The script first collects build inputs in the run folder, then Docker uses that folder as the build context. The selected task is always baked into the image as `/TASK.md` with mode 0444, and its `task.json` as `/opt/task.json`. The task's `starter/` and `data/` are not part of the image: they are copied into `work/` on the host. Build files are limited by `.dockerignore`. Changes to the source folders in Tasks apply to later runs.
 - The agent runs as UID 1000 with no capabilities, a read-only image filesystem and no network interfaces except loopback. Temporary files are on tmpfs; the home folder and Unix sockets are in Docker volumes.
 - A relay container (`sbx-model-relay`) replaces the two TCP bridges. It accepts only `POST /v1/messages` from the agent, sets the model and sampling from `.env`, and adds the key from its own tmpfs. `up` passes the key over stdin; after a Docker restart, run `up` again. A reverse socket forwards connections to 127.0.0.1:3000 to the app. The agent gets a dummy token.
 - The [claucal profile](../custom-code/claucal-profile-setup.md), [Claude Code settings](https://code.claude.com/docs/en/env-vars), [Strata](https://github.com/Niko1221/Strata) and the [local server configuration](../local-model/README.md) were used to connect. The model server (`MODEL_HOST:MODEL_PORT`) reports model qwen3.8-flash-next-coder-iq1_m and context 131072 (now `MODEL_*` in `.env`; the token, originally read from the claucal profile, is now `MODEL_AUTH_TOKEN` in `.env`).
@@ -133,9 +169,9 @@ The task, app UI, agent communication and reports are in English. The main sessi
 
 ## Python
 
-The /opt/venv virtual environment is already on PATH for python, python3 and pip. The packages to install come from `requirements.md` in the selected task folder. It is copied to `runs/run_N/requirements.txt` and used for the build. The [web task](Tasks/task_web/requirements.md) provides web frameworks, scientific computing, visualization, document processing and other libraries. FFmpeg, SQLite and Node.js Chromium are part of the base image.
+The /opt/venv virtual environment is already on PATH for python, python3 and pip. The packages to install come from `requirements.txt` in the selected task folder. It is copied to `runs/run_N/requirements.txt` and used for the build. The [web task](Tasks/task_web/requirements.txt) provides web frameworks, scientific computing, visualization, document processing and other libraries. FFmpeg, SQLite, ripgrep and jq are part of the base image; Chromium only when `task.json` has `"chromium": true` (the web task does; the game and git tasks don't). Other Debian packages go in `apt` in `task.json`.
 
-The [game requirements](Tasks/task_game/requirements.md) also include `prompt-toolkit`, `pexpect` and `pytest-timeout`. NumPy, SciPy, pandas and the Python standard library are available for simulations.
+The [game requirements](Tasks/task_game/requirements.txt) also include `prompt-toolkit`, `pexpect` and `pytest-timeout`. NumPy, SciPy, pandas and the Python standard library are available for simulations.
 
 To see the exact versions in the current image and check dependencies:
 
@@ -152,9 +188,9 @@ Strata runs with VISION=off. A request with a PNG returns HTTP 400. Screenshots 
 
 By default `start` passes xhigh. For another level run, for example, `./sandbox.ps1 start -Effort high`. Available: low, medium, high, xhigh and max. The [Claude Code option](https://code.claude.com/docs/en/cli-reference) applies to the session; the proxy passes `output_config.effort` to Strata for all of its requests. high and xhigh were tested. The server may map different values to the same mode. A distinct reasoning depth per level is not confirmed.
 
-The optional `-Timer` parameter sets a total time budget in whole minutes for any task, e.g. `./sandbox.ps1 start -Task ./Tasks/task_game -Timer 30`. The clock starts when Claude Code starts. The coordinator receives the deadline and a Bash command to check the remaining seconds through a worker, passes them to all workers and plans work leaving time for verification and the report. At the deadline the Claude Code process and its children are killed, logs are saved and the script returns exit code 124. The container keeps running. Without `-Timer` no time budget is added.
+The optional `-Timer` parameter sets a total time budget in whole minutes for any task, e.g. `./sandbox.ps1 start -Task ./Tasks/task_game -Timer 30`. The clock starts when Claude Code starts. The coordinator receives the deadline and a Bash command to check the remaining seconds through a worker, passes them to all workers and plans work leaving time for verification and the report. At the deadline the Claude Code process and its children are killed, logs are saved and the script returns exit code 124. The container keeps running. Without `-Timer` (or `timer` in `task.json`) no time budget is added.
 
-The optional `-Git` switch gives the agent git, e.g. `./sandbox.ps1 start -Task ./Tasks/task_game -Git`. The agent image keeps git with the identity `sandbox-agent <agent@sandbox.local>`, `/work` is initialised as a repository on branch `main`, and the coordinator is told to have workers commit after each stage. Commits are local only: the agent has no network and no credentials, so nothing is pushed. To get the history on the host, use `git clone ./runs/run_N/work` or `git fetch ./runs/run_N/work`. Without `-Git`, git is removed from the agent image. The setting is saved as `git` in `run.json`, and `up` on an existing run keeps it. Note: a `runs/run_N/work/.git` folder makes this repository record `work/` as an embedded repository (a commit pointer, not the files), so deal with it before committing the run folder.
+The optional `-Git` switch gives the agent git, e.g. `./sandbox.ps1 start -Task ./Tasks/task_game -Git`. The agent image keeps git with the identity `sandbox-agent <agent@sandbox.local>`, `/work` is initialised as a repository on branch `main`, and the coordinator is told to have workers commit after each stage. Commits are local only: the agent has no network and no credentials, so nothing is pushed. To get the history on the host, use `git clone ./runs/run_N/work` or `git fetch ./runs/run_N/work`. Without `-Git` (or `"git": true` in `task.json`), git is removed from the agent image. The setting is saved as `git` in `run.json`, and `up` on an existing run keeps it. If `work/data` exists, it is added to the agent repository's `.git/info/exclude`. Note: a `runs/run_N/work/.git` folder makes this repository record `work/` as an embedded repository (a commit pointer, not the files), so deal with it before committing the run folder.
 
 During a run, Claude Code events are written to `runs/run_N/events.jsonl`, except the intermediate `thinking_tokens` counters. Proxy responses and Claude Code logs are stored in Docker volumes. When the task finishes, on `./sandbox.ps1 logs` and before a reset, a separate temporary container reads both volumes and the event file read-only and builds `responses.html` in the run folder. Raw logs stay in Docker until the volumes are reset. If report generation fails, the previous HTML and the volumes are kept. Authorization headers are not written to the response log.
 

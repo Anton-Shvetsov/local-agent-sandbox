@@ -1,7 +1,6 @@
 const assert = require('node:assert/strict')
 const fs = require('node:fs')
 const net = require('node:net')
-const { chromium } = require('playwright')
 async function check() {
   assert.equal(process.getuid(), 1000)
   assert.deepEqual(Object.keys(require('node:os').networkInterfaces()), ['lo'])
@@ -9,6 +8,8 @@ async function check() {
   for (const p of ['/mnt/c','/mnt/host','/host_mnt','/Users','/Volumes','/run/host-services','/var/run/docker.sock','/tmp/strata']) assert(!fs.existsSync(p),p)
   assert(fs.readFileSync('/TASK.md').length)
   assert.throws(() => fs.openSync('/TASK.md','a'), /EROFS|EACCES/)
+  JSON.parse(fs.readFileSync('/opt/task.json','utf8'))
+  assert.throws(() => fs.openSync('/opt/task.json','a'), /EROFS|EACCES/)
   assert(!fs.existsSync('/TASK_GAME.md'))
   assert.throws(() => fs.writeFileSync('/opt/test-write','x'), /EROFS|EACCES/)
   fs.writeFileSync('/tmp/sandbox-private','private')
@@ -28,28 +29,43 @@ async function check() {
   }
   const {execFileSync} = require('node:child_process')
   execFileSync('python', ['-m','pip','check'], {stdio:'inherit'})
+  // Imports only the modules the selected task installed, so check works with any task's requirements.txt.
   execFileSync('python', ['-c', `
-import sys, importlib.metadata as md
-import fastapi, flask, django, sqlalchemy, duckdb, numpy, scipy, pandas, polars, sklearn, sympy, networkx
-import cv2, PIL, matplotlib, plotly, cairosvg, soundfile, openpyxl, docx, reportlab, pytest, hypothesis, pymorphy3
-import prompt_toolkit, pexpect
-from playwright.sync_api import sync_playwright
+import os, sys, importlib, importlib.util, importlib.metadata as md
 assert sys.prefix == '/opt/venv'
-assert duckdb.sql("SELECT 6 * 7").fetchall()[0][0] == 42
-with pexpect.spawn(sys.executable, ['-c', 'import os; assert os.isatty(0); print(input().upper())'], encoding='utf-8', timeout=5, echo=False) as child:
-    child.sendline('pty smoke')
-    child.expect_exact('PTY SMOKE')
-    child.expect(pexpect.EOF)
-assert child.exitstatus == 0
-print('Python PTY OK')
-with sync_playwright() as pw:
-    browser = pw.chromium.launch()
-    page = browser.new_page()
-    page.goto('http://127.0.0.1:3000/')
-    assert page.inner_text('body') == 'SANDBOX-SMOKE'
-    browser.close()
-print('Python Chromium OK, packages:',len(list(md.distributions())))
+modules = ['fastapi', 'flask', 'django', 'sqlalchemy', 'duckdb', 'numpy', 'scipy', 'pandas', 'polars', 'sklearn', 'sympy', 'networkx',
+           'cv2', 'PIL', 'matplotlib', 'plotly', 'cairosvg', 'soundfile', 'openpyxl', 'docx', 'reportlab', 'pytest', 'hypothesis', 'pymorphy3',
+           'prompt_toolkit', 'pexpect']
+present = [m for m in modules if importlib.util.find_spec(m)]
+for m in present: importlib.import_module(m)
+print('Python imports OK:', ' '.join(present) or 'none of the checked modules installed')
+if 'duckdb' in present:
+    import duckdb
+    assert duckdb.sql("SELECT 6 * 7").fetchall()[0][0] == 42
+if 'pexpect' in present:
+    import pexpect
+    with pexpect.spawn(sys.executable, ['-c', 'import os; assert os.isatty(0); print(input().upper())'], encoding='utf-8', timeout=5, echo=False) as child:
+        child.sendline('pty smoke')
+        child.expect_exact('PTY SMOKE')
+        child.expect(pexpect.EOF)
+    assert child.exitstatus == 0
+    print('Python PTY OK')
+if os.environ.get('CHECK_CHROMIUM') == '1' and importlib.util.find_spec('playwright'):
+    from playwright.sync_api import sync_playwright
+    with sync_playwright() as pw:
+        browser = pw.chromium.launch()
+        page = browser.new_page()
+        page.goto('http://127.0.0.1:3000/')
+        assert page.inner_text('body') == 'SANDBOX-SMOKE'
+        browser.close()
+    print('Python Chromium OK')
+print('Python packages:', len(list(md.distributions())))
 `], {stdio:'inherit'})
+  if (process.env.CHECK_CHROMIUM !== '1') {
+    console.log('Chromium disabled for this task: browser and vision checks skipped')
+    return
+  }
+  const { chromium } = require('playwright')
   const browser = await chromium.launch()
   try {
     const page = await browser.newPage()

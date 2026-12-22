@@ -4,7 +4,8 @@ param(
     [ValidateSet('low','medium','high','xhigh','max')][string]$Effort='xhigh',
     [ValidateNotNullOrEmpty()][string]$Task='Tasks/task_web',
     [ValidateRange(1,2147483647)][int]$Timer,
-    [switch]$Git
+    [switch]$Git,
+    [ValidatePattern('^(run_[1-9][0-9]*|last|none)$')][string]$Continue
 )
 $ErrorActionPreference = 'Stop'
 $invocationDirectory = (Get-Location).Path
@@ -78,15 +79,98 @@ function Resolve-TaskDirectory([string]$path, [bool]$explicit) {
     if (!$item.PSIsContainer) { throw "Expected a task directory: $candidate" }
     return $item.FullName
 }
-if ($Action -in 'up','start','build','check') {
-    $taskDirectory = Resolve-TaskDirectory $Task ($PSBoundParameters.ContainsKey('Task'))
-    $taskSource = Join-Path $taskDirectory 'Task.md'
-    $requirementsSource = Join-Path $taskDirectory 'requirements.md'
-    foreach ($path in $taskSource,$requirementsSource) {
-        if (!(Test-Path -LiteralPath $path -PathType Leaf)) { throw "Missing task input: $path" }
+function Get-PathKind([string]$path) {
+    # Never follows a symlink: a link (even a dangling one) is reported as 'link'.
+    if ($null -ne [IO.FileInfo]::new($path).LinkTarget) { return 'link' }
+    if ([IO.Directory]::Exists($path)) { return 'directory' }
+    if ([IO.File]::Exists($path)) { return 'file' }
+    return 'none'
+}
+function Assert-TaskDirectory([string]$directory) {
+    # Exact, case-sensitive names: a typo such as Data/ or requirements.md is an error, not silently ignored.
+    $expected = [ordered]@{ 'Task.md' = 'file'; 'task.json' = 'file'; 'requirements.txt' = 'file'; 'starter' = 'directory'; 'data' = 'directory' }
+    $found = @()
+    foreach ($item in Get-ChildItem -LiteralPath $directory -Force) {
+        if ($item.Name -ceq '.DS_Store') { continue }   # macOS Finder clutter
+        $kind = $null
+        foreach ($name in $expected.Keys) { if ($item.Name -ceq $name) { $kind = $expected[$name] } }
+        if (!$kind) { throw "Unexpected entry in task folder: $($item.FullName). Allowed: Task.md, task.json, requirements.txt, starter/, data/" }
+        if ((Get-PathKind $item.FullName) -ne $kind) { throw "$($item.FullName) must be a $kind (not a symlink)" }
+        $found += $item.Name
+    }
+    foreach ($name in 'Task.md','task.json','requirements.txt') {
+        if ($found -cnotcontains $name) { throw "Missing task input: $(Join-Path $directory $name)" }
+    }
+    if ($found -ccontains 'starter' -and (Get-PathKind (Join-Path $directory 'starter/data')) -ne 'none') {
+        throw "starter/ must not contain data: work/data is reserved for the task's data/ folder and is not committed"
     }
 }
-$timerMinutes = if ($PSBoundParameters.ContainsKey('Timer')) { $Timer } else { $null }
+function Read-TaskConfig([string]$path) {
+    $text = [IO.File]::ReadAllText($path)
+    try { $config = ConvertFrom-Json -InputObject $text -AsHashtable -ErrorAction Stop } catch { throw "Invalid JSON in ${path}: $($_.Exception.Message)" }
+    if ($config -isnot [Collections.IDictionary]) { throw "$path must contain a JSON object, e.g. {}" }
+    $names = 'chromium','apt','git','effort','timer','memory','cpus','shm','continue'
+    foreach ($key in $config.Keys) {
+        if ($key -cnotin $names) { throw "Unknown key '$key' in $path. Allowed: $($names -join ', ')" }
+    }
+    $value = @{}
+    foreach ($key in $names) { $value[$key] = $config[$key] }
+    $isInteger = { param($v) $v -is [int] -or $v -is [long] }
+    $sizePattern = '^[1-9][0-9]*[kmg]$'
+    foreach ($key in 'chromium','git') {
+        if ($null -ne $value[$key] -and $value[$key] -isnot [bool]) { throw "$key in $path must be true or false" }
+    }
+    $apt = @()
+    if ($null -ne $value.apt) {
+        if ($value.apt -isnot [Collections.IList]) { throw "apt in $path must be a list of package names" }
+        foreach ($package in $value.apt) {
+            if ($package -isnot [string] -or $package -cnotmatch '^[a-z0-9][a-z0-9.+-]*$') { throw "Bad apt package name in ${path}: $package" }
+            $apt += $package
+        }
+    }
+    if ($null -ne $value.effort -and $value.effort -cnotin 'low','medium','high','xhigh','max') { throw "effort in $path must be one of low, medium, high, xhigh, max" }
+    if ($null -ne $value.timer -and (!(& $isInteger $value.timer) -or $value.timer -lt 1 -or $value.timer -gt [int]::MaxValue)) { throw "timer in $path must be a whole number of minutes" }
+    foreach ($key in 'memory','shm') {
+        if ($null -ne $value[$key] -and ($value[$key] -isnot [string] -or $value[$key] -cnotmatch $sizePattern)) { throw "$key in $path must be a size like `"8g`", `"512m`"" }
+    }
+    if ($null -ne $value.cpus -and (!(& $isInteger $value.cpus) -and $value.cpus -isnot [double] -and $value.cpus -isnot [decimal] -or $value.cpus -le 0)) { throw "cpus in $path must be a positive number" }
+    if ($null -ne $value['continue'] -and ($value['continue'] -isnot [string] -or $value['continue'] -cnotmatch '^(run_[1-9][0-9]*|last)$')) { throw "continue in $path must be null, `"last`" or a run name like `"run_5`"" }
+    $value.apt = $apt
+    return $value
+}
+if ($Action -in 'up','start','build','check') {
+    $taskDirectory = Resolve-TaskDirectory $Task ($PSBoundParameters.ContainsKey('Task'))
+    Assert-TaskDirectory $taskDirectory
+    $taskSource = Join-Path $taskDirectory 'Task.md'
+    $taskConfigSource = Join-Path $taskDirectory 'task.json'
+    $requirementsSource = Join-Path $taskDirectory 'requirements.txt'
+    $taskConfig = Read-TaskConfig $taskConfigSource
+    # A flag given on the command line wins over task.json, which wins over the built-in defaults.
+    $continueFrom = if ($PSBoundParameters.ContainsKey('Continue')) { if ($Continue -eq 'none') { $null } else { $Continue } } else { $taskConfig['continue'] }
+    $taskSettings = [pscustomobject]@{
+        effort = if ($PSBoundParameters.ContainsKey('Effort')) { $Effort } elseif ($taskConfig.effort) { $taskConfig.effort } else { 'xhigh' }
+        timer = if ($PSBoundParameters.ContainsKey('Timer')) { $Timer } elseif ($taskConfig.timer) { [int]$taskConfig.timer } else { $null }
+        git = if ($PSBoundParameters.ContainsKey('Git')) { [bool]$Git } else { [bool]$taskConfig.git }
+        chromium = [bool]$taskConfig.chromium
+        apt = [string[]]$taskConfig.apt
+        memory = $taskConfig.memory
+        cpus = $taskConfig.cpus
+        shm = if ($taskConfig.shm) { $taskConfig.shm } else { '1g' }
+        continueFrom = $continueFrom
+    }
+}
+$gitGiven = $PSBoundParameters.ContainsKey('Git')
+$continueGiven = $PSBoundParameters.ContainsKey('Continue')
+function Set-SandboxEnvironment($settings) {
+    # Build arguments and container limits for compose. $settings is $taskSettings or a run.json;
+    # a run.json from before task.json has no chromium entry, and those images always had Chromium.
+    $env:SANDBOX_GIT = if ($settings.git) { '1' } else { '0' }
+    $env:SANDBOX_CHROMIUM = if ($null -eq $settings.chromium -or $settings.chromium) { '1' } else { '0' }
+    $env:SANDBOX_APT = @($settings.apt | Where-Object { $_ }) -join ' '
+    $env:SANDBOX_MEMORY = if ($settings.memory) { $settings.memory } else { '0' }
+    $env:SANDBOX_CPUS = if ($settings.cpus) { [string]::Format([Globalization.CultureInfo]::InvariantCulture, '{0}', $settings.cpus) } else { '0' }
+    $env:SANDBOX_SHM = if ($settings.shm) { $settings.shm } else { '1g' }
+}
 function Invoke-ProjectCompose {
     & docker compose -p $project @composeFiles @args
     if ($LASTEXITCODE) { throw "Compose failed ($LASTEXITCODE)" }
@@ -224,10 +308,10 @@ function Select-Run([string]$name) {
     $env:SANDBOX_RUN_NAME = $name
     $env:SANDBOX_WORK_DIR = "./runs/$name/work"
     $env:SANDBOX_RUN_CONTEXT = "./runs/$name"
-    # A rebuild of an existing run keeps the git setting it was created with.
+    # A rebuild of an existing run keeps the git, Chromium, apt and limit settings it was created with.
     $metadataPath = Join-Path $run 'run.json'
     if (Test-Path -LiteralPath $metadataPath -PathType Leaf) {
-        $env:SANDBOX_GIT = if ((Get-Content -LiteralPath $metadataPath -Raw | ConvertFrom-Json).git) { '1' } else { '0' }
+        Set-SandboxEnvironment (Get-Content -LiteralPath $metadataPath -Raw | ConvertFrom-Json)
     }
     return $run
 }
@@ -253,26 +337,163 @@ function Copy-BuildInputs([string]$run) {
         if ($_ -match '^\s*MODEL_AUTH_TOKEN\s*=') { 'MODEL_AUTH_TOKEN=<redacted>' } else { $_ }
     }
     [IO.File]::WriteAllLines((Join-Path $run 'run.env'), [string[]]$snapshot, $utf8)
-    $taskSnapshot = Join-Path $run 'TASK.md'
-    $requirementsSnapshot = Join-Path $run 'requirements.txt'
-    if ($taskSource -ne $taskSnapshot) { Copy-Item -LiteralPath $taskSource -Destination $taskSnapshot -Force }
-    if ($requirementsSource -ne $requirementsSnapshot) { Copy-Item -LiteralPath $requirementsSource -Destination $requirementsSnapshot -Force }
+    foreach ($pair in @(@($taskSource,'TASK.md'), @($requirementsSource,'requirements.txt'), @($taskConfigSource,'task.json'))) {
+        $snapshot = Join-Path $run $pair[1]
+        if ($pair[0] -ne $snapshot) { Copy-Item -LiteralPath $pair[0] -Destination $snapshot -Force }
+    }
+}
+function Remove-Tree([string]$path) {
+    # Deletes a file, symlink or directory tree. A symlink is deleted itself and never followed.
+    switch (Get-PathKind $path) {
+        'link' { if ($onWindows -and [IO.Directory]::Exists($path)) { [IO.Directory]::Delete($path) } else { [IO.File]::Delete($path) } }
+        'directory' {
+            foreach ($entry in [IO.Directory]::GetFileSystemEntries($path)) { Remove-Tree $entry }
+            [IO.Directory]::Delete($path)
+        }
+        'file' {
+            if ($onWindows) { [IO.File]::SetAttributes($path, [IO.FileAttributes]::Normal) }
+            [IO.File]::Delete($path)
+        }
+    }
+}
+function Get-SpecialFiles([string]$root) {
+    # FIFOs, sockets and devices. PowerShell reports them as plain files, and reading a FIFO would hang the copy.
+    $set = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+    if ($onWindows) { return ,$set }
+    $output = & find $root '(' -type p -o -type s -o -type b -o -type c ')' -print0
+    if ($LASTEXITCODE) { throw "Could not scan $root for special files" }
+    foreach ($path in (($output -join "`n") -split "`0")) {
+        if ($path) { [void]$set.Add([IO.Path]::GetFullPath($path)) }
+    }
+    return ,$set
+}
+function Copy-Tree([string]$source, [string]$destination, [switch]$FromRun, $stats) {
+    # Copies the contents of $source into $destination, replacing entries with the same name. Never follows symlinks,
+    # in the source or in the destination (writing through a link left by the agent could overwrite a host file).
+    # -FromRun: the source is an agent-written work/; its symlinks are recreated as links, special files are skipped.
+    # Otherwise (a task's starter/ or data/): symlinks and special files are an error, .DS_Store is skipped.
+    if (!$stats) { $stats = [pscustomobject]@{ Files = 0; Bytes = [long]0; Special = (Get-SpecialFiles $source) } }
+    $kind = Get-PathKind $destination
+    if ($kind -ne 'directory') {
+        if ($kind -ne 'none') { Remove-Tree $destination }
+        [void][IO.Directory]::CreateDirectory($destination)
+    }
+    foreach ($child in [IO.DirectoryInfo]::new($source).GetFileSystemInfos()) {
+        if (!$FromRun -and $child.Name -ceq '.DS_Store') { continue }
+        $target = Join-Path $destination $child.Name
+        if ($null -ne $child.LinkTarget) {
+            if (!$FromRun) { throw "Symlinks are not allowed in task folders: $($child.FullName)" }
+            if ((Get-PathKind $target) -ne 'none') { Remove-Tree $target }
+            try {
+                if ($onWindows -and $child -is [IO.DirectoryInfo]) { [void][IO.Directory]::CreateSymbolicLink($target, $child.LinkTarget) }
+                else { [void][IO.File]::CreateSymbolicLink($target, $child.LinkTarget) }
+                $stats.Files += 1
+            } catch { Write-Warning "Symlink not copied: $($child.FullName) -> $($child.LinkTarget): $($_.Exception.Message)" }
+        } elseif ($child -is [IO.DirectoryInfo]) {
+            $null = Copy-Tree $child.FullName $target -FromRun:$FromRun -stats $stats
+        } elseif ($stats.Special.Contains([IO.Path]::GetFullPath($child.FullName))) {
+            if (!$FromRun) { throw "Special files (FIFO, socket, device) are not allowed in task folders: $($child.FullName)" }
+            Write-Warning "Special file not copied: $($child.FullName)"
+        } else {
+            if ((Get-PathKind $target) -notin 'none','file') { Remove-Tree $target }
+            [IO.File]::Copy($child.FullName, $target, $true)
+            $stats.Files += 1
+            $stats.Bytes += $child.Length
+        }
+    }
+    return $stats
+}
+function Resolve-ContinueRun([string]$run) {
+    # Turns task.json "continue" (or -Continue) into the run folder whose work/ the new run starts from.
+    $name = $taskSettings.continueFrom
+    if (!$name) { return $null }
+    $current = if ($run) { Split-Path -Leaf $run } else { '' }
+    if ($name -eq 'last') {
+        # The newest run that got as far as a session: prepared and build_failed runs have an untouched work/.
+        $name = $null
+        $best = 0
+        foreach ($directory in Get-ChildItem -LiteralPath $runsRoot -Directory) {
+            if ($directory.Name -notmatch '^run_([1-9][0-9]*)$' -or $directory.Name -eq $current -or [long]$Matches[1] -le $best) { continue }
+            $number = [long]$Matches[1]
+            $metadataPath = Join-Path $directory.FullName 'run.json'
+            if (!(Test-Path -LiteralPath $metadataPath -PathType Leaf)) { continue }
+            if ((Get-Content -LiteralPath $metadataPath -Raw | ConvertFrom-Json).status -in 'prepared','build_failed') { continue }
+            $name = $directory.Name
+            $best = $number
+        }
+        if (!$name) { throw 'continue is "last", but there is no earlier run with a session to continue from' }
+    }
+    if ($name -eq $current) { throw "$current cannot continue from itself" }
+    $source = Join-Path $runsRoot $name
+    if ((Get-PathKind $source) -eq 'none') { throw "continue: $name does not exist in $runsRoot" }
+    Assert-RealDirectory $source
+    Assert-RealDirectory (Join-Path $source 'work')
+    return $source
+}
+function Copy-TaskFiles([string]$run, [string]$continueSource) {
+    # Fills work/: the continued run's work/, then starter/ on top, then data/ into work/data.
+    $work = Join-Path $run 'work'
+    $counts = [ordered]@{ starterFiles = 0; dataFiles = 0; dataBytes = [long]0 }
+    if ($continueSource) {
+        $copied = Copy-Tree (Join-Path $continueSource 'work') $work -FromRun
+        Write-Host "Continued from $(Split-Path -Leaf $continueSource): $($copied.Files) files and links"
+    }
+    $starter = Join-Path $taskDirectory 'starter'
+    if ((Get-PathKind $starter) -eq 'directory') { $counts.starterFiles = (Copy-Tree $starter $work).Files }
+    $data = Join-Path $taskDirectory 'data'
+    if ((Get-PathKind $data) -eq 'directory') {
+        $copied = Copy-Tree $data (Join-Path $work 'data')
+        $counts.dataFiles = $copied.Files
+        $counts.dataBytes = $copied.Bytes
+    }
+    return $counts
 }
 function Prepare-Run([string]$run) {
+    # Checks first, before anything in the run folder changes.
+    $continueSource = Resolve-ContinueRun $run
+    $work = Join-Path $run 'work'
+    # A run is prepared again by each up/start until its session starts; refill work/ from the current task each time.
+    # Only a run that run.json marks as prepared is cleared: no session has written to its work/ yet.
+    $entries = [IO.Directory]::GetFileSystemEntries($work)
+    if ($entries) {
+        $metadataPath = Join-Path $run 'run.json'
+        $isPrepared = (Test-Path -LiteralPath $metadataPath -PathType Leaf) -and ((Get-Content -LiteralPath $metadataPath -Raw | ConvertFrom-Json).status -eq 'prepared')
+        if (!$isPrepared) { throw "$work is not empty and run.json does not mark the run as prepared; not overwriting it. Use reset, then start for a new run." }
+    }
     Copy-BuildInputs $run
-    $env:SANDBOX_GIT = if ($Git) { '1' } else { '0' }
+    foreach ($entry in $entries) { Remove-Tree $entry }
+    $continuedTaskSource = $null
+    if ($continueSource) {
+        $sourceMetadataPath = Join-Path $continueSource 'run.json'
+        if (Test-Path -LiteralPath $sourceMetadataPath -PathType Leaf) { $continuedTaskSource = (Get-Content -LiteralPath $sourceMetadataPath -Raw | ConvertFrom-Json).taskSource }
+    }
+    $counts = Copy-TaskFiles $run $continueSource
+    Set-SandboxEnvironment $taskSettings
     $metadata = [ordered]@{
         run = Split-Path -Leaf $run
         taskDirectory = $taskDirectory
         task = 'TASK.md'
         taskSource = $taskSource
         taskSHA256 = (Get-FileHash -LiteralPath (Join-Path $run 'TASK.md')).Hash.ToLowerInvariant()
+        taskConfig = 'task.json'
+        taskConfigSource = $taskConfigSource
+        taskConfigSHA256 = (Get-FileHash -LiteralPath (Join-Path $run 'task.json')).Hash.ToLowerInvariant()
         requirements = 'requirements.txt'
         requirementsSource = $requirementsSource
         requirementsSHA256 = (Get-FileHash -LiteralPath (Join-Path $run 'requirements.txt')).Hash.ToLowerInvariant()
-        effort = $Effort
-        timerMinutes = $timerMinutes
-        git = [bool]$Git
+        effort = $taskSettings.effort
+        timerMinutes = $taskSettings.timer
+        git = $taskSettings.git
+        chromium = $taskSettings.chromium
+        apt = @($taskSettings.apt)
+        memory = $taskSettings.memory
+        cpus = $taskSettings.cpus
+        shm = $taskSettings.shm
+        continuedFrom = if ($continueSource) { Split-Path -Leaf $continueSource } else { $null }
+        continuedTaskSource = $continuedTaskSource
+        starterFiles = $counts.starterFiles
+        dataFiles = $counts.dataFiles
+        dataBytes = $counts.dataBytes
         createdAt = [DateTimeOffset]::UtcNow.ToString('o')
         startedAt = $null
         deadlineUnix = $null
@@ -389,17 +610,21 @@ function Initialize-Run([switch]$NewSession) {
                 return $run
             }
             if (!$NewSession) {
-                if ($PSBoundParameters.ContainsKey('Git') -and $env:SANDBOX_GIT -ne $(if ($Git) { '1' } else { '0' })) {
-                    throw "$(Split-Path -Leaf $run) was created $(if ($Git) { 'without' } else { 'with' }) -Git. Use start for a new run with a different git setting."
+                # up on a run whose session has started keeps that run's settings (restored by Select-Run).
+                if ($gitGiven -and $env:SANDBOX_GIT -ne $(if ($Git) { '1' } else { '0' })) {
+                    throw "$(Split-Path -Leaf $run) was created $(if ($Git) { 'without' } else { 'with' }) git. Use start for a new run with a different git setting."
                 }
+                if ($continueGiven) { throw "-Continue applies only when a new run is created; $(Split-Path -Leaf $run) already exists. Use start." }
                 Start-ProjectStack | Out-Host
                 return $run
             }
         }
+        $null = Resolve-ContinueRun ''   # fail on a bad "continue" before the current stack is removed
         Remove-ProjectStack $agent | Out-Host
     } elseif (Invoke-ProjectCompose ps -aq) {
         Invoke-ProjectCompose down -v | Out-Host
     }
+    $null = Resolve-ContinueRun ''   # and before a new run folder is created
     $run = New-Run
     Start-PreparedRun $run
     return $run
@@ -408,16 +633,16 @@ function Save-RunMetadata([string]$path, $metadata) {
     [IO.File]::WriteAllText($path, ($metadata | ConvertTo-Json -Depth 5), $utf8)
 }
 function Remove-BuildInputs([string]$directory) {
-    foreach ($file in 'Dockerfile','compose.yaml','compose.tailscale.yaml','.dockerignore','run.env','agent.cjs','relay.cjs','agents.json','timer.py','TASK.md','requirements.txt') {
+    foreach ($file in 'Dockerfile','compose.yaml','compose.tailscale.yaml','.dockerignore','run.env','agent.cjs','relay.cjs','agents.json','timer.py','TASK.md','requirements.txt','task.json') {
         $path = Join-Path $directory $file
         if (Test-Path -LiteralPath $path -PathType Leaf) { Remove-Item -LiteralPath $path -Force }
     }
 }
-$previousWorkDir = $env:SANDBOX_WORK_DIR
-$previousRunName = $env:SANDBOX_RUN_NAME
-$previousRunContext = $env:SANDBOX_RUN_CONTEXT
-$previousGit = $env:SANDBOX_GIT
-$env:SANDBOX_GIT = if ($Git) { '1' } else { '0' }
+$sandboxVariables = 'SANDBOX_WORK_DIR','SANDBOX_RUN_NAME','SANDBOX_RUN_CONTEXT','SANDBOX_GIT','SANDBOX_CHROMIUM','SANDBOX_APT','SANDBOX_MEMORY','SANDBOX_CPUS','SANDBOX_SHM'
+$previousEnvironment = @{}
+foreach ($name in $sandboxVariables) { $previousEnvironment[$name] = [Environment]::GetEnvironmentVariable($name) }
+# Actions without a task (stop, logs, app, reset, validate) use the compose defaults; Select-Run restores a run's own settings.
+Set-SandboxEnvironment $(if ($taskSettings) { $taskSettings } else { [pscustomobject]@{ git = [bool]$Git } })
 $env:SANDBOX_WORK_DIR = './work'
 $env:SANDBOX_RUN_NAME = 'legacy'
 $env:SANDBOX_RUN_CONTEXT = '.'
@@ -456,27 +681,34 @@ try {
             $run = Initialize-Run -NewSession
             Write-Host "Run directory: $run"
             Write-Host "App (when running): $appUrl"
+            $metadataPath = Join-Path $run 'run.json'
+            $metadata = Get-Content -LiteralPath $metadataPath -Raw | ConvertFrom-Json
+            # start always runs a freshly prepared run, so run.json holds the settings resolved from task.json and the flags.
+            $timerMinutes = $metadata.timerMinutes
+            $effortLevel = $metadata.effort
             if ($timerMinutes) {
                 & docker compose -p $project @composeFiles exec -T sbx-agent test -r /opt/timer.py
                 if ($LASTEXITCODE) { throw 'Timer is unavailable in the running agent. Run up after the current session finishes.' }
             }
-            $metadataPath = Join-Path $run 'run.json'
-            $metadata = Get-Content -LiteralPath $metadataPath -Raw | ConvertFrom-Json
-            $inputHashes = Invoke-ProjectCompose exec -T sbx-agent sha256sum /TASK.md /opt/requirements.txt
-            if ($inputHashes[0] -notlike "$($metadata.taskSHA256) *" -or $inputHashes[1] -notlike "$($metadata.requirementsSHA256) *") {
-                throw 'Built task or requirements differ from the run snapshot'
+            $inputHashes = Invoke-ProjectCompose exec -T sbx-agent sha256sum /TASK.md /opt/requirements.txt /opt/task.json
+            if ($inputHashes[0] -notlike "$($metadata.taskSHA256) *" -or $inputHashes[1] -notlike "$($metadata.requirementsSHA256) *" -or $inputHashes[2] -notlike "$($metadata.taskConfigSHA256) *") {
+                throw 'Built task, requirements or task.json differ from the run snapshot'
             }
             Invoke-ProjectCompose cp 'sbx-agent:/opt/installed.txt' (Join-Path $run 'installed.txt')
             & docker compose -p $project @composeFiles exec -T sbx-agent sh -c 'command -v git' | Out-Null
             if ([bool]$metadata.git -ne ($LASTEXITCODE -eq 0)) { throw "git in the agent image does not match the run setting (git: $($metadata.git))" }
-            if ($metadata.git) { Invoke-ProjectCompose exec -T sbx-agent git -C /work init -q | Out-Host }
+            if ($metadata.git) {
+                Invoke-ProjectCompose exec -T sbx-agent git -C /work init -q | Out-Host
+                # Task data stays out of the agent's commits too (this repository ignores runs/*/work/data/).
+                Invoke-ProjectCompose exec -T sbx-agent sh -c 'if [ -d /work/data ]; then grep -qx /data/ /work/.git/info/exclude 2>/dev/null || echo /data/ >> /work/.git/info/exclude; fi'
+            }
             $agent = Get-ProjectAgent
             $startedAt = [DateTimeOffset]::UtcNow
             $metadata.startedAt = $startedAt.ToString('o')
             $metadata.model = $agent.Model
             $metadata.image = $agent.Image
             $metadata.status = 'running'
-            if ($metadata.timerMinutes) { $metadata.deadlineUnix = $startedAt.ToUnixTimeSeconds() + ([long]$Timer * 60) }
+            if ($metadata.timerMinutes) { $metadata.deadlineUnix = $startedAt.ToUnixTimeSeconds() + ([long]$timerMinutes * 60) }
             Save-RunMetadata $metadataPath $metadata
             $log = [IO.StreamWriter]::new((Join-Path $run 'events.jsonl'),$false,$utf8)
             $log.AutoFlush = $true
@@ -489,14 +721,14 @@ try {
                     $prompt += ' /work is a git repository and git is available to workers (local only: there is no remote and no network). Have workers commit their changes with descriptive messages after each completed stage, and make a final commit before the report. Keep generated dependencies and caches out of commits with a .gitignore.'
                 }
                 $command = @('claude')
-                if ($PSBoundParameters.ContainsKey('Timer')) {
+                if ($timerMinutes) {
                     $deadline = $metadata.deadlineUnix
                     $remainingCommand = 'echo $(( {0} - $(date +%s) ))' -f $deadline
-                    $prompt += " You have $Timer minutes of wall-clock time for the entire task, including design, implementation, testing and the final report. Your session and its subprocesses will be forcibly terminated at the deadline, Unix timestamp $deadline. To check remaining time in seconds, ask a worker to run this Bash command: ``$remainingCommand``. A zero or negative result means the time budget has expired. Pass the same deadline and command to all workers. Check the remaining time before each stage and during long work. Budget time for verification and complete the final report before the deadline, honestly documenting any unfinished work."
+                    $prompt += " You have $timerMinutes minutes of wall-clock time for the entire task, including design, implementation, testing and the final report. Your session and its subprocesses will be forcibly terminated at the deadline, Unix timestamp $deadline. To check remaining time in seconds, ask a worker to run this Bash command: ``$remainingCommand``. A zero or negative result means the time budget has expired. Pass the same deadline and command to all workers. Check the remaining time before each stage and during long work. Budget time for verification and complete the final report before the deadline, honestly documenting any unfinished work."
                     $command = @('python','/opt/timer.py',[string]$deadline,'claude')
                 }
-                $command += @('-p','--effort',$Effort,'--agents','/opt/agents.json','--agent','coordinator','--dangerously-skip-permissions','--verbose','--output-format','stream-json',$prompt)
-                & docker compose -p $project @composeFiles exec -T -e "ANTHROPIC_CUSTOM_HEADERS=X-Model-Effort: $Effort" sbx-agent @command | ForEach-Object {
+                $command += @('-p','--effort',$effortLevel,'--agents','/opt/agents.json','--agent','coordinator','--dangerously-skip-permissions','--verbose','--output-format','stream-json',$prompt)
+                & docker compose -p $project @composeFiles exec -T -e "ANTHROPIC_CUSTOM_HEADERS=X-Model-Effort: $effortLevel" sbx-agent @command | ForEach-Object {
                     $line = $_
                     $event = $null
                     if ($line.Contains('"thinking_tokens"')) {
@@ -508,7 +740,7 @@ try {
                     Write-Output $line
                 }
                 $metadata.exitCode = $LASTEXITCODE
-                if ($PSBoundParameters.ContainsKey('Timer') -and $LASTEXITCODE -eq 124) {
+                if ($timerMinutes -and $LASTEXITCODE -eq 124) {
                     $timedOut = $true
                     $metadata.status = 'timed_out'
                 } elseif ($LASTEXITCODE) {
@@ -526,7 +758,7 @@ try {
                 Save-ProjectLogs $run $agent.Id
             }
             if ($timedOut) {
-                Write-Warning "Timer expired after $Timer minutes. Agent terminated. Logs saved in $run."
+                Write-Warning "Timer expired after $timerMinutes minutes. Agent terminated. Logs saved in $run."
                 exit 124
             }
         }
@@ -576,13 +808,13 @@ try {
                 $checkTargets = @((Get-Setting 'CHECK_BLOCKED_TARGETS') -split ',' | ForEach-Object { $_.Trim() } | Where-Object { $_ })
                 $checkTargets += '{0}:{1}' -f (Get-Setting 'MODEL_HOST'),(Get-Setting 'MODEL_PORT')
                 if ($modelRoute -eq 'tailscale') { $checkTargets += 'sbx-ts-egress:1055' }
-                Get-Content -Raw check.cjs | docker compose -p $project @composeFiles exec -T -e "CHECK_BLOCKED_TARGETS=$($checkTargets -join ',')" sbx-agent node -
+                Get-Content -Raw check.cjs | docker compose -p $project @composeFiles exec -T -e "CHECK_BLOCKED_TARGETS=$($checkTargets -join ',')" -e "CHECK_CHROMIUM=$env:SANDBOX_CHROMIUM" sbx-agent node -
                 if ($LASTEXITCODE) { throw 'Container checks failed' }
                 $curl = if ($onWindows) { 'curl.exe' } else { 'curl' }
                 $page = & $curl -fsS --noproxy '*' --max-time 10 $appUrl
                 if ($LASTEXITCODE -or $page -ne 'SANDBOX-SMOKE') { throw 'Host localhost failed' }
                 Write-Output "Host OK: $appUrl"
-                $events = Invoke-ProjectCompose exec -T -e "ANTHROPIC_CUSTOM_HEADERS=X-Model-Effort: $Effort" sbx-agent claude -p --effort $Effort --agents /opt/agents.json --agent coordinator --dangerously-skip-permissions --verbose --output-format stream-json --max-turns 12 'Delegate to a worker using the Agent tool. Ask it to write only OK to /work/probe.txt using Write. Then reply DONE.'
+                $events = Invoke-ProjectCompose exec -T -e "ANTHROPIC_CUSTOM_HEADERS=X-Model-Effort: $($taskSettings.effort)" sbx-agent claude -p --effort $taskSettings.effort --agents /opt/agents.json --agent coordinator --dangerously-skip-permissions --verbose --output-format stream-json --max-turns 12 'Delegate to a worker using the Agent tool. Ask it to write only OK to /work/probe.txt using Write. Then reply DONE.'
                 $calls = foreach ($line in $events) {
                     $event = $line | ConvertFrom-Json
                     if ($event.type -eq 'assistant') {
@@ -596,7 +828,7 @@ try {
                 Invoke-ProjectCompose exec -T sbx-model-relay sh -c 'ls /home/node | cut -d- -f2-2 | sort | uniq -c; find /home/node -name "*.thinking.txt" | wc -l'
                 if ($calls -notcontains 'Agent') { throw 'No Agent call detected' }
                 if ((Get-Content -Raw (Join-Path $smokeWork 'probe.txt')).Trim() -ne 'OK') { throw 'Write failed' }
-                if ((Get-Item (Join-Path $smokeWork 'probe.png')).Length -lt 100) { throw 'Screenshot missing' }
+                if ($taskSettings.chromium -and (Get-Item (Join-Path $smokeWork 'probe.png')).Length -lt 100) { throw 'Screenshot missing' }
                 Get-Item (Join-Path $smokeWork 'probe.*') | Select-Object Name,Length,@{Name='Owner';Expression={Get-FileOwner $_.FullName}}
                 Save-ProjectLogs $smokeRoot
                 $smokeReport = Get-Content -LiteralPath (Join-Path $smokeRoot 'responses.html') -Raw -Encoding UTF8
@@ -619,8 +851,5 @@ try {
 } finally {
     if ($lockTaken) { $launchLock.ReleaseMutex() }
     if ($launchLock) { $launchLock.Dispose() }
-    $env:SANDBOX_WORK_DIR = $previousWorkDir
-    $env:SANDBOX_RUN_NAME = $previousRunName
-    $env:SANDBOX_RUN_CONTEXT = $previousRunContext
-    $env:SANDBOX_GIT = $previousGit
+    foreach ($name in $sandboxVariables) { [Environment]::SetEnvironmentVariable($name, $previousEnvironment[$name]) }
 }

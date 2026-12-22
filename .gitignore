@@ -9,6 +9,9 @@ runs/*/responses/
 runs/*/claude/
 *.log
 
+# Task data copied into each run (Tasks/<name>/data -> work/data): large inputs, not results.
+runs/*/work/data/
+
 # Temporary folders of "check" and "build".
 runs/smoke/
 runs/.build-*/

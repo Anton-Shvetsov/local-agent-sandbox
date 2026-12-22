@@ -4,5 +4,6 @@
 !agent.cjs
 !TASK.md
 !requirements.txt
+!task.json
 !agents.json
 !timer.py
