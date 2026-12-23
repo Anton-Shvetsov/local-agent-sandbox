@@ -67,7 +67,7 @@ The script, Compose project, volumes, container label and effort header were ren
 ./sandbox.ps1 up
 ```
 
-Run `check` on first launch or after changes. It needs `APP_HOST_PORT` to be free. It uses a separate Compose project and a temporary `runs/smoke` folder, and removes its own containers, volumes and probe files. The VISION UNAVAILABLE warning is expected with the current server.
+Run `check` on first launch or after changes. It needs `APP_HOST_PORT` to be free. It uses a separate Compose project and a temporary `runs/smoke` folder, and removes its own containers, volumes and probe files. With a chromium task it also sends the model an image: expect `Vision OK` from a model with vision; `VISION UNAVAILABLE` is a warning, not a failure (see [Vision](#vision)).
 
 `up` prepares the environment for a run. `start` runs the task; if needed it creates a new run folder and brings the environment up itself. Claude Code auto-approves tools inside the container. Output goes to the terminal as JSON lines.
 
@@ -245,9 +245,9 @@ docker compose exec -T sbx-agent cat /opt/installed.txt
 docker compose exec -T sbx-agent python -m pip check
 ```
 
-## Limitation
+## Vision
 
-Strata runs with VISION=off. A request with a PNG returns HTTP 400. Screenshots can be taken, but the model cannot read them. As agreed, the server was left unchanged. The web task states that vision is disabled and that screenshots need not be taken or analyzed.
+Whether the agent can look at images depends on the model and its server: qwen4 can; qwen3.8 on Strata with VISION=off cannot, and a request with a PNG returns HTTP 400. `Task.md` should tell the agent which case applies: whether to open and judge its own screenshots, or not to take them at all.
 
 ## Effort level and response logging
 
@@ -275,7 +275,7 @@ python ./responses_html.py ./runs/run_1
 Invoke-Item ./runs/run_1/responses.html
 ```
 
-The script reads `responses/*.sse`, `*.json` and `*.thinking.txt`. If `events.jsonl` and Claude Code logs are present, it links responses to agents and to tool call results. The report shows a sequential feed of messages, thinking, tool calls and their results, with full-text search and filters by agent and tool. Thinking, arguments and full command output expand inline. Responses that can't be linked to an agent appear under Unknown agent.
+The script reads `responses/*.sse`, `*.json` and `*.thinking.txt`. If `events.jsonl` and Claude Code logs are present, it links responses to agents and to tool call results. The report shows a sequential feed of messages, thinking, tool calls and their results, with full-text search and filters by agent and tool. Thinking, arguments and full command output expand inline. Images the agent opened are shown in place (click for full size); each one is stored once. Responses that can't be linked to an agent appear under Unknown agent.
 
 `responses.html` opens locally in a browser. All report data is embedded in the HTML; no extra packages or web server are needed. Automatic generation uses Python from the Docker image; Python on the host is only needed to convert old logs by hand. The `-o` option sets a different output path.
 

@@ -3,6 +3,7 @@
 import argparse
 from collections import Counter
 from datetime import datetime, timezone
+import hashlib
 import json
 from pathlib import Path
 import re
@@ -10,6 +11,9 @@ import sys
 
 
 RESPONSE_NAME = re.compile(r"^(\d+)-([^-]+)-.+\.(?:sse|json|thinking\.txt)$")
+
+# Image types the report embeds; anything else in a tool result stays as text.
+IMAGE_TYPES = ("image/png", "image/jpeg", "image/gif", "image/webp")
 
 
 def json_lines(path):
@@ -144,6 +148,23 @@ def journal_index(run, claude_dir=None):
     return owners, results, agents, parents, summaries
 
 
+def extract_images(result, images):
+    """Move base64 images out of a tool result, so each is stored once and stays out of the text search."""
+    content = result.get("content")
+    if not isinstance(content, list):
+        return result
+    parts = []
+    for part in content:
+        source = part.get("source") if isinstance(part, dict) and part.get("type") == "image" else None
+        if (isinstance(source, dict) and source.get("type") == "base64"
+                and source.get("media_type") in IMAGE_TYPES and isinstance(source.get("data"), str)):
+            key = hashlib.sha256(source["data"].encode()).hexdigest()[:16]
+            images[key] = {"type": source["media_type"], "data": source["data"]}
+            part = {"type": "image", "image": key}
+        parts.append(part)
+    return {**result, "content": parts}
+
+
 def collect(run, response_dir, claude_dir=None):
     messages, results, agents, parents, summaries = journal_index(run, claude_dir)
     files = sorted(
@@ -153,6 +174,7 @@ def collect(run, response_dir, claude_dir=None):
     )
     raw_files = {path.stem for path in files if path.suffix in (".sse", ".json")}
     rows = []
+    images = {}
     for path in files:
         match = RESPONSE_NAME.match(path.name)
         if path.name.endswith(".thinking.txt"):
@@ -188,7 +210,7 @@ def collect(run, response_dir, claude_dir=None):
         agents.setdefault(agent, agent)
         for block in blocks:
             if block.get("type") == "tool_use" and block.get("id") in results:
-                block["result"] = results[block["id"]]
+                block["result"] = extract_images(results[block["id"]], images)
         rows.append({
             "file": path.name,
             "time": int(match[1]),
@@ -209,6 +231,7 @@ def collect(run, response_dir, claude_dir=None):
         "generated": datetime.now(timezone.utc).isoformat(),
         "agents": {agent: agents[agent] for agent in counts},
         "delegations": parents,
+        "images": images,
         "rows": rows,
     }
 
@@ -282,6 +305,10 @@ pre{white-space:pre-wrap;overflow-wrap:anywhere;word-break:break-word;margin:0;p
 .result{margin:3px 0 7px 2px;color:var(--muted)}
 .result pre{background:var(--paper);margin:4px 0;border-left:2px solid var(--line)}
 .result-preview{white-space:nowrap;overflow:hidden;text-overflow:ellipsis;display:block}
+.shot{display:block;margin:6px 0;padding:0;border:1px solid var(--line);border-radius:5px;background:var(--paper);max-width:100%;overflow:auto;cursor:zoom-in}
+.shot img{display:block;max-width:100%;max-height:420px}
+.shot.full{cursor:zoom-out}
+.shot.full img{max-width:none;max-height:none}
 .field{padding:8px 0 0;color:var(--muted);font-size:12px}
 .error{color:var(--red)}
 .badge{font-size:11px;background:var(--soft);border-radius:4px;padding:2px 6px;color:var(--muted)}
@@ -436,6 +463,27 @@ function renderText(parent, text) {
     }
   }
 }
+const imageUrls = {};
+function imageUrl(id) {
+  // One blob per image: the timeline is rebuilt on every search keystroke.
+  if (!imageUrls[id]) {
+    const image = data.images[id];
+    const bytes = Uint8Array.from(atob(image.data), c => c.charCodeAt(0));
+    imageUrls[id] = URL.createObjectURL(new Blob([bytes], {type:image.type}));
+  }
+  return imageUrls[id];
+}
+function renderImage(id, name) {
+  const button = node('button','shot');
+  button.title = 'Показать в полном размере / уменьшить';
+  const img = node('img');
+  img.alt = name || 'Изображение';
+  img.addEventListener('error',()=>button.replaceWith(node('div','result error','Не удалось показать изображение')));
+  try { img.src = imageUrl(id); } catch { return node('div','result error','Не удалось показать изображение'); }
+  button.append(img);
+  button.addEventListener('click',()=>button.classList.toggle('full'));
+  return button;
+}
 function renderTool(block) {
   const error = block.result?.is_error;
   const card = node('section','block tool'+(error?' error':''));
@@ -459,9 +507,14 @@ function renderTool(block) {
   });
   body.append(details);
   if (block.result) {
-    const result = block.result.content;
-    const label = (error ? 'Ошибка: ' : 'Результат: ') + (firstLine(result)||'пусто');
-    collapsible(body,label,result,false,'result'+(error?' error':''));
+    const content = block.result.content;
+    const images = Array.isArray(content) ? content.filter(p => p.type === 'image' && p.image) : [];
+    const result = images.length ? content.filter(p => !images.includes(p)) : content;
+    if (!images.length || result.length) {
+      const label = (error ? 'Ошибка: ' : 'Результат: ') + (firstLine(result)||'пусто');
+      collapsible(body,label,result,false,'result'+(error?' error':''));
+    }
+    for (const part of images) body.append(renderImage(part.image,input.file_path));
   } else {
     body.append(node('div','result','└ Результат отсутствует в журнале'));
   }
