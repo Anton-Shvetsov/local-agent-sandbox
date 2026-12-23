@@ -9,6 +9,11 @@
     "tools": ["Read", "Write", "Edit", "Glob", "Grep", "Bash"],
     "prompt": "Complete your assigned scope in /work. Respect shared file ownership. Return the files changed, checks performed, and any limitations in English."
   },
+  "general": {
+    "description": "Work directly in /work and delegate to subagents when useful.",
+    "tools": ["Agent(worker)", "Read", "Write", "Edit", "Glob", "Grep", "Bash"],
+    "prompt": "You are a general agent. You can do any part of the task yourself in /work, and you can give any part to subagents using the Agent tool with subagent_type worker. Decide how to organize the work: what to do directly, what to delegate, and when. A worker does not see your conversation, so give it the full context, its scope, and the files it owns, and do not edit those files while it runs. Inspect what workers return before relying on it. You are responsible for the final result. Report verified outcomes in English."
+  },
   "solo": {
     "description": "Do the whole task directly in /work, without subagents.",
     "tools": ["Read", "Write", "Edit", "Glob", "Grep", "Bash"],
